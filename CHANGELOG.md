@@ -1,3 +1,38 @@
+1.8.0 (2026-09-28)
+------------------
+
+  - steam: compare /proc comm names as bytes; a process name that is not
+    UTF-8 ended the default run with a traceback
+  - udev: read sysfs names as UTF-8 with replacement; a truncated multibyte
+    name raised instead of printing U+FFFD
+  - udev: accept 1-4 hex digits per id; -1 printed as -001 and fffff
+    overflowed the 16-bit pair
+  - udev: sort nodes without int(); a superscript digit or a 5000-digit
+    node number raised
+  - udev: the debug line says ids=mixed when sysfs gave one of the two ids;
+    udevadm stderr is cut to its last 200 characters
+  - steam: a loginusers.vdf key must be 1-20 ASCII digits; a superscript
+    digit or a 5000-digit key raised
+  - steam: the HINT line keeps the quotes of an EXCEPT value, so shell
+    characters inside it stay quoted
+  - steam: the Proton env filter row names the settings that turn sdlinput
+    on, and says set, not add, for PROTON_NO_STEAMINPUT=0
+  - runtime: label Wine's own HID mouse and keyboard (845e:0001, 845e:0002)
+    wine-mouse and wine-keyboard instead of joystick
+  - runtime: the Valve Proton PASS row says the build keeps the hint; a log
+    mtime outside datetime's range prints ? instead of raising
+  - usage: --appid takes 1 to 4294967295 in ASCII digits, --timeout at most
+    86400, path options a non-empty value; each used to raise or guess
+  - main: --help works under python -OO; files and child output decode as
+    UTF-8 whatever the locale
+  - dry-run: stop at a missing Steam root instead of printing None/ paths;
+    a log candidate counts only as a regular file, as in a real run
+  - debug: log the compat tool, blacklist, controller.txt sightings,
+    running state and each Proton log candidate
+  - docs: README: option limits, empty values, --debug scope, JSON exposed
+    labels, env filter fixes, probe interpreter, table padding
+
+
 1.7.0 (2026-09-26)
 ------------------
 
@@ -6,8 +41,6 @@
   - main: a stdout error other than a closed pipe, such as a full disk, is
     reported on stderr instead of a traceback; the exit code stands
   - probe: no empty debug line for the child's final newline
-  - docs: README: output errors never change the exit code; which line
-    separators a udev record cannot carry
 
 
 1.6.0 (2026-09-26)

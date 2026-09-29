@@ -1,6 +1,6 @@
 # joystick-ignore-check
 
-Version 1.7.0 (2026-09-26). Script: `joystick-ignore-check.py`.
+Version 1.8.0 (2026-09-28). Script: `joystick-ignore-check.py`.
 
 Find keyboards and mice that Linux enumerates as joysticks, and prove a Proton
 game no longer sees them.
@@ -24,14 +24,14 @@ Proton's own `trace:hid` log. It writes nothing.
 
 ## Requirements
 
-| Component | Requirement                      | Notes |
-|-----------|----------------------------------|-------|
-| OS        | Linux with systemd-udev          | reads `udevadm info --export-db` and sysfs; tested on CachyOS packages (systemd 262) and Ubuntu 24.04 (255) |
-| Python    | >= 3.11                          | standard library only; tested on 3.11, 3.12, 3.13 and 3.14 |
-| Steam     | native or Flatpak                | reads `config/`, `userdata/*/config/` and `logs/` under the Steam root |
+| Component | Requirement                             | Notes |
+|-----------|-----------------------------------------|-------|
+| OS        | Linux with systemd-udev                 | reads `udevadm info --export-db` and sysfs; tested on CachyOS packages (systemd 262) and Ubuntu 24.04 (255) |
+| Python    | >= 3.11                                 | standard library only; tested on 3.11, 3.12, 3.13 and 3.14 |
+| Steam     | native or Flatpak                       | reads `config/`, `userdata/*/config/` and `logs/` under the Steam root |
 | Proton    | Valve Proton 9 to 11, proton-cachyos 11 | upstream Wine never reads the variable |
-| Optional  | libSDL2 (`sdl2-compat` on Arch)  | host enumeration probe; `--no-probe` skips it |
-| Session   | the desktop user                 | joystick nodes carry `uaccess` for the active seat; an SSH session sees none unless the user is in the `input` group |
+| Optional  | libSDL2 (`sdl2-compat` on Arch)         | host enumeration probe; `--no-probe` skips it |
+| Session   | the desktop user                        | joystick nodes carry `uaccess` for the active seat; an SSH session sees none unless the user is in the `input` group |
 
 ## Quick Start
 
@@ -57,13 +57,13 @@ put the game in controller mode.
 
 ## Modes
 
-| Flag                        | Action                                                 | Runs                          |
-|-----------------------------|--------------------------------------------------------|-------------------------------|
+| Flag                        | Action                                                 | Runs |
+|-----------------------------|--------------------------------------------------------|------|
 | none                        | check the game's Steam configuration                   | `udevadm`, two probe children |
-| `--proton-log [PATH]`       | prove the result from a `PROTON_LOG=+hid` run          | `udevadm`                     |
-| `--hint`                    | print only the launch-options line; JSON with `--json` | `udevadm`                     |
-| `--dry-run`                 | list every step with resolved paths                    | nothing                       |
-| `--version`, `-h`, `--help` | version, usage                                         | nothing                       |
+| `--proton-log [PATH]`       | prove the result from a `PROTON_LOG=+hid` run          | `udevadm` |
+| `--hint`                    | print only the launch-options line; JSON with `--json` | `udevadm` |
+| `--dry-run`                 | list every step with resolved paths                    | nothing |
+| `--version`, `-h`, `--help` | version, usage                                         | nothing |
 
 Diagnostics go to stderr as `key=value` lines; stdout carries the report. The
 probe initializes SDL's joystick subsystem the way any game does. Color needs a
@@ -74,16 +74,20 @@ fall back to ASCII when the locale cannot encode box drawing.
 
 | Option              | Default         | Meaning |
 |---------------------|-----------------|---------|
-| `--appid ID`        | `310510`        | Steam AppID to check |
+| `--appid ID`        | `310510`        | Steam AppID to check, 1 to 4294967295 |
 | `--steam-root DIR`  | auto            | Steam directory; tries `~/.local/share/Steam`, `~/.steam/steam`, `~/.steam/root` and both Flatpak paths |
 | `--vendors LIST`    | `3434,362d`     | hex vendor ids to flag (Keychron, Lemokey); names containing keychron, lemokey, keyboard, mouse, numpad or keypad are flagged as well |
 | `--json`            | off             | one JSON object instead of the tables; a run that exits 3, 4 or 5 prints `exit` and `error` |
-| `--debug`           | off             | a `debug=` line per decision on stderr |
+| `--debug`           | off             | a `debug=` line per lookup on stderr: udev records, Steam files, compat tool, blacklist, probe output, log candidates |
 | `--no-probe`        | off             | skip the libSDL2 probe |
-| `--timeout SEC`     | `20`            | limit for each child process |
+| `--timeout SEC`     | `20`            | limit for each child process, at most 86400 |
 | `--udev-db FILE`    | live `udevadm`  | read a saved `udevadm info --export-db` dump |
 | `--sysfs DIR`       | `/sys`          | sysfs root |
 | `--proc DIR`        | `/proc`         | procfs root, for the running-Steam note |
+
+An empty `--steam-root`, `--udev-db`, `--sysfs` or `--proc` value is a usage
+error; an empty `--proton-log` value searches the default places, as a bare
+`--proton-log` does.
 
 ## Proof Workflow
 
@@ -119,7 +123,9 @@ fall back to ASCII when the locale cannot encode box drawing.
 | `winebus exposed (all)`   | runtime | INFO: every pair the game was given |
 
 `RESULT` is FAIL when any row fails, PASS otherwise, and NONE when the config
-check flags no device.
+check flags no device. In `--json` output, `proton.exposed` labels each pair
+`gamepad` or `joystick`; Wine's own mouse and keyboard devices (`845e:0001`,
+`845e:0002`) are `wine-mouse` and `wine-keyboard`.
 
 ## Exit Codes
 
@@ -168,9 +174,10 @@ belongs to another launch. The row says when the log header's
 `Effective WINEDEBUG` had no `+hid` channel; with `+hid` on and nothing
 logged, play to the main menu before quitting.
 
-**`Proton env filter` FAIL.** proton-cachyos removed the hint. Drop
-`PROTON_USE_SDL` or `PROTON_PREFER_SDL`, add `PROTON_NO_STEAMINPUT=0` in
-Wayland mode, or run the game on Valve Proton.
+**`Proton env filter` FAIL.** proton-cachyos removed the hint. Drop what the
+row names (`PROTON_USE_SDL`, `PROTON_PREFER_SDL`, or `sdlinput` in
+`STEAM_COMPAT_CONFIG`), set `PROTON_NO_STEAMINPUT=0` in Wayland mode, or run
+the game on Valve Proton.
 
 **Steam settings changed but the check still fails.** `localconfig.vdf` can
 lag behind edits made while Steam runs, and the script notes a running
@@ -179,15 +186,17 @@ client. Exit Steam and re-run, or rely on `--proton-log`.
 ## Security Notes
 
 The script needs no privileges and opens files read-only; launch-option values
-are parsed, never executed. The probe starts `python3 -I` without the two SDL
-variables, loads libSDL2 and initializes its joystick and game-controller
-subsystems, which is what any SDL game does at startup; `--no-probe` skips
-it. The report and the diagnostics escape control characters and invisible
-formatting characters (bidi overrides, zero-width marks, line separators), so a
-device name or a log line cannot drive the terminal or disguise text. udev
-records are split on newlines only, so U+2028 and the other Unicode separators
-in a name cannot add a property line; a newline in a name is indistinguishable
-in udev's own text format.
+are parsed, never executed. The probe runs the current interpreter with `-I`,
+without the two SDL variables; it loads libSDL2 and initializes its joystick
+and game-controller subsystems, which is what any SDL game does at startup;
+`--no-probe` skips it. Files and child output are decoded as UTF-8 with
+invalid bytes replaced, whatever the locale, so a truncated device or process
+name cannot stop the run. The report and the diagnostics escape control
+characters and invisible formatting characters (bidi overrides, zero-width
+marks, line separators), so a device name or a log line cannot drive the
+terminal or disguise text. udev records are split on newlines only, so U+2028
+and the other Unicode separators in a name cannot add a property line; a
+newline in a name is indistinguishable in udev's own text format.
 
 ## Sources
 
