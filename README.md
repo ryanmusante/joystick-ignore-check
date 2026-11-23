@@ -1,6 +1,6 @@
 # joystick-ignore-check
 
-Version 1.8.0 (2026-09-28). Script: `joystick-ignore-check.py`.
+Version 1.9.0 (2026-10-29). Script: `joystick-ignore-check.py`.
 
 Find keyboards and mice that Linux enumerates as joysticks, and prove a Proton
 game no longer sees them.
@@ -21,6 +21,11 @@ Steam Input must also be disabled for the game, because its virtual pad
 (`28de:11ff`) is exempt from the ignore list. `joystick-ignore-check.py` finds
 the pairs, checks both settings in Steam's files and proves the result from
 Proton's own `trace:hid` log. It writes nothing.
+
+Only the launch options count toward coverage. When the session already
+exports the variable (ry-install's `ENV_VARS` does), an INFO row names the
+inherited pairs, and `HINT=` repeats them, because a launch-option value
+replaces the session one.
 
 ## Requirements
 
@@ -114,11 +119,12 @@ error; an empty `--proton-log` value searches the default places, as a bare
 | `hint covers devices`     | config  | every flagged pair matches winebus's needle in the launch options; a set EXCEPT allow-list decides instead |
 | `hint token form`         | config  | the hint precedes `%command%`, is not an `@file` value and holds only `0x%04x/0x%04x` tokens |
 | `EXCEPT allow-list`       | config  | INFO: `SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT` is set and overrides the ignore list; the `HINT=` line drops flagged pairs from it |
-| `Steam Input layer`       | config  | Steam Input is disabled for the game, `controller_blacklist` covers every flagged pair, or proton-cachyos runs with `PROTON_NO_STEAMINPUT` |
+| `session hint`            | config  | INFO: the session exports the hint and the launch options do not; coverage reads the launch options only |
+| `Steam Input layer`       | config  | Steam Input is disabled for the game, `controller_blacklist` covers every flagged pair, or proton-cachyos runs with `PROTON_NO_STEAMINPUT=1` |
 | `Proton env filter`       | both    | the mapped compat tool, or the logged Proton build, keeps the hint |
 | `libSDL2 probe`           | config  | the host libSDL2 hides every flagged pair under the hint; WARN when it never listed them |
 | `Proton hid trace`        | runtime | the log holds `trace:hid` lines |
-| `winebus flagged devices` | runtime | winebus ignored every flagged pair and exposed none; logged pairs from a `--vendors` vendor count as flagged |
+| `winebus flagged devices` | runtime | winebus exposed no flagged pair and ignored at least one; logged pairs from a `--vendors` vendor count as flagged |
 | `Steam virtual pad`       | runtime | no `28de:11ff` pad reached the game |
 | `winebus exposed (all)`   | runtime | INFO: every pair the game was given |
 
@@ -152,7 +158,8 @@ stderr.
   `UseSteamControllerConfig`, `config/config.vdf` for `controller_blacklist`
   and `CompatToolMapping`, and `logs/controller.txt`.
 - **Processes** — `/proc/*/comm`, to note a running Steam client.
-- **Proton** — `steam-<appid>.log` in `$PROTON_LOG_DIR`, `~` or
+- **Proton** — `steam-<appid>.log`, or proton-cachyos's
+  `steam-<appid>-<version>.log` (newest first), in `$PROTON_LOG_DIR`, `~` or
   `~/.var/app/com.valvesoftware.Steam`, or the file or directory given to
   `--proton-log`; last session only.
 

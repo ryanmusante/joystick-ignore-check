@@ -1,0 +1,12 @@
+# Lint and format settings for joystick-ignore-check.py:
+# `ruff check joystick-ignore-check.py`, `ruff format joystick-ignore-check.py`.
+line-length = 100
+target-version = "py311"
+
+[lint]
+select = ["ALL"]
+ignore = [
+    "COM812",  # trailing commas are the formatter's call
+    "D203",    # docstring layout follows D211 (no blank line before a class docstring)
+    "D213",    # and D212 (summary on the first line)
+]

@@ -1,3 +1,17 @@
+1.9.0 (2026-10-29)
+------------------
+
+  - proton: find proton-cachyos's steam-APPID-VERSION.log, newest first;
+    --proton-log exited 5 on every proton-cachyos 11.0-20261014 run
+  - steam: credit proton-cachyos's Steam Input drop only to
+    PROTON_NO_STEAMINPUT=1, the one value winebus tests
+  - hint: keep the session's inherited pairs in HINT= and name them in a
+    session hint INFO row; coverage still reads the launch options only
+  - code: split build_parser and report_json under 50 lines; ship a
+    ruff.toml so ruff check runs clean
+  - readme: session hint row, versioned Proton log, winebus row wording
+
+
 1.8.0 (2026-09-28)
 ------------------
 

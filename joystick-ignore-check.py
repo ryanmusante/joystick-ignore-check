@@ -5,7 +5,7 @@
 # requires-python = ">=3.11"
 # dependencies = []
 # ///
-"""joystick-ignore-check 1.8.0 (2026-09-28): keyboards/mice enumerated as joysticks.
+"""joystick-ignore-check 1.9.0 (2026-10-29): keyboards/mice enumerated as joysticks.
 
 Find input devices that Linux classifies as joysticks but are keyboards or mice
 (Keychron HE firmware builds a joystick interface), verify the per-game SDL
@@ -45,7 +45,7 @@ from typing import TYPE_CHECKING, NoReturn, TextIO
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
-VERSION = "1.8.0"
+VERSION = "1.9.0"
 HINT_VAR = "SDL_GAMECONTROLLER_IGNORE_DEVICES"
 EXCEPT_VAR = "SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT"  # allow-list; wins over HINT_VAR
 # proton-cachyos check_environment() order; a later variable overrides an earlier one
@@ -589,7 +589,8 @@ def allow_without(match: re.Match[str], pairs: set[Pair]) -> str:
 
 def recommend(launch: str, pairs: set[Pair]) -> str:
     """Launch options to paste: merged hint first, flagged pairs pruned from EXCEPT, rest kept."""
-    existing: set[Pair] = set()
+    # A launch-option list replaces the session one, so keep the session pairs in it
+    existing = written_pairs(os.environ.get(HINT_VAR, ""))
     for match in HINT_ASSIGN_RE.finditer(launch):
         existing |= written_pairs(match.group(0))
     assignment = f"{HINT_VAR}={','.join(fmt_pair(p) for p in sorted(existing | pairs))}"
@@ -717,6 +718,10 @@ def hint_rows(launch: str, want: set[Pair]) -> list[Row]:
         rows.append(
             ["EXCEPT allow-list", "INFO", "set: overrides ignore list, hides unlisted pads"]
         )
+    session = written_pairs(os.environ.get(HINT_VAR, ""))
+    if session and env_value(env_part(launch), HINT_VAR) is None:
+        note = f"inherited {fmt_pairs(session)}; only launch options are checked"
+        rows.append(["session hint", "INFO", note])
     return rows
 
 
@@ -728,7 +733,7 @@ def steam_input_row(info: SteamInfo, want: set[Pair]) -> Row:
     if info.blacklist is not None and want <= info.blacklist:
         return [name, "PASS", "blacklist covers"]
     no_si = env_value(env_part(info.launch), "PROTON_NO_STEAMINPUT")
-    if tool_family(info.compat_tool) == "cachyos" and nonzero(no_si):
+    if tool_family(info.compat_tool) == "cachyos" and no_si == "1":  # winebus tests for exactly "1"
         return [name, "PASS", "proton-cachyos PROTON_NO_STEAMINPUT drops the pad"]
     if want & info.seen:
         return [name, "FAIL", f"Steam saw {fmt_pairs(want & info.seen)}"]
@@ -849,13 +854,22 @@ def probe_rows(want: set[Pair], hint_line: str, timeout: float, *, debug: bool) 
     return [["libSDL2 probe", "PASS", "hint hides all flagged"]]
 
 
+def logs_in(base: Path, appid: str) -> list[Path]:
+    """steam-<appid>.log and proton-cachyos's steam-<appid>-<version>.log in base, newest first."""
+    try:
+        versioned = list(base.glob(f"steam-{appid}-*.log"))
+    except OSError:
+        versioned = []
+    return sorted([base / f"steam-{appid}.log", *versioned], key=mtime_or_zero, reverse=True)
+
+
 def proton_log_candidates(arg: str | None, appid: str) -> list[Path]:
     """--proton-log PATH, else Proton's default dirs: $PROTON_LOG_DIR, ~, Flatpak Steam's ~."""
     if arg:
         given = user_path(arg)
-        return [given / f"steam-{appid}.log" if is_dir(given) else given]
+        return logs_in(given, appid) if is_dir(given) else [given]
     bases = [os.environ.get("PROTON_LOG_DIR"), "~", FLATPAK_HOME]
-    return [user_path(b) / f"steam-{appid}.log" for b in bases if b]
+    return [path for b in bases if b for path in logs_in(user_path(b), appid)]
 
 
 def first_log(candidates: list[Path], *, debug: bool) -> Path | None:
@@ -1083,6 +1097,13 @@ def build_parser() -> argparse.ArgumentParser:
     add("--json", action="store_true", help="machine output: one JSON object")
     add("--debug", action="store_true", help="key=value line per lookup on stderr")
     add("--no-probe", action="store_true", help="skip the libSDL2 enumeration probe")
+    add_input_options(parser)
+    return parser
+
+
+def add_input_options(parser: argparse.ArgumentParser) -> None:
+    """Declare the timeout and the data-source overrides."""
+    add = parser.add_argument
     add(
         "--timeout",
         type=float,
@@ -1110,7 +1131,6 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="DIR",
         help="procfs root (default /proc)",
     )
-    return parser
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -1225,41 +1245,48 @@ def report_text(rep: Report) -> str:
     return "\n".join(out)
 
 
+def steam_json(info: SteamInfo | None) -> dict[str, object] | None:
+    """Return the Steam-side facts of the report, or None when Steam was not read."""
+    if info is None:
+        return None
+    return {
+        "root": str(info.root),
+        "account": info.account,
+        "account_selection": info.account_how,
+        "accounts": info.accounts,
+        "app_nodes": info.nodes_seen,
+        "launch_options": info.launch,
+        "use_steam_controller_config": info.steam_input_cfg,
+        "controller_blacklist": sorted(map(fmt_pair, info.blacklist))
+        if info.blacklist is not None
+        else None,
+        "controller_txt_seen": sorted(map(fmt_pair, info.seen)),
+        "compat_tool": info.compat_tool,
+        "compat_tool_source": info.compat_how,
+        "steam_running": info.steam_running,
+    }
+
+
+def proton_json(trace: ProtonTrace | None) -> dict[str, object] | None:
+    """Return the winebus trace facts of the report, or None without --proton-log."""
+    if trace is None:
+        return None
+    return {
+        "log": str(trace.path),
+        "mtime": trace.mtime,
+        "sessions": trace.sessions,
+        "proton": trace.proton,
+        "options": trace.options,
+        "effective_winedebug": trace.winedebug,
+        "hid_lines": trace.hid_lines,
+        "ignored": sorted(map(fmt_pair, trace.ignored)),
+        "exposed": {fmt_pair(p): kind for p, kind in sorted(trace.exposed.items())},
+        "steam_virtual_pad": trace.virtual,
+    }
+
+
 def report_json(rep: Report) -> str:
     """Serialize the full report as one JSON object."""
-    info, trace = rep.info, rep.trace
-    steam = None
-    if info is not None:
-        steam = {
-            "root": str(info.root),
-            "account": info.account,
-            "account_selection": info.account_how,
-            "accounts": info.accounts,
-            "app_nodes": info.nodes_seen,
-            "launch_options": info.launch,
-            "use_steam_controller_config": info.steam_input_cfg,
-            "controller_blacklist": sorted(map(fmt_pair, info.blacklist))
-            if info.blacklist is not None
-            else None,
-            "controller_txt_seen": sorted(map(fmt_pair, info.seen)),
-            "compat_tool": info.compat_tool,
-            "compat_tool_source": info.compat_how,
-            "steam_running": info.steam_running,
-        }
-    proton = None
-    if trace is not None:
-        proton = {
-            "log": str(trace.path),
-            "mtime": trace.mtime,
-            "sessions": trace.sessions,
-            "proton": trace.proton,
-            "options": trace.options,
-            "effective_winedebug": trace.winedebug,
-            "hid_lines": trace.hid_lines,
-            "ignored": sorted(map(fmt_pair, trace.ignored)),
-            "exposed": {fmt_pair(p): kind for p, kind in sorted(trace.exposed.items())},
-            "steam_virtual_pad": trace.virtual,
-        }
     devices = [
         {
             "node": d.node,
@@ -1277,8 +1304,8 @@ def report_json(rep: Report) -> str:
         "mode": rep.mode,
         "appid": rep.appid,
         "devices": devices,
-        "steam": steam,
-        "proton": proton,
+        "steam": steam_json(rep.info),
+        "proton": proton_json(rep.trace),
         "checks": checks,
         "hint": rep.hint,
         "result": rep.result,
