@@ -1,3 +1,17 @@
+1.10.0 (2026-11-26)
+-------------------
+
+  - proton: read proton-cachyos's mode variables from the session as well;
+    an exported PROTON_USE_SDL=1 passed while the hint was deleted
+  - proton: count PROTON_ADD_CONFIG options, keep STEAM_COMPAT_CONFIG
+    tokens as written and credit a session PROTON_NO_STEAMINPUT=1
+  - proton: wayland mode deletes the hint only with WAYLAND_DISPLAY set;
+    without it the env filter row warns instead of failing
+  - debug: log the proton-cachyos modes the config check derives
+  - readme: Wayland condition, session sources, Python 3.15 tested,
+    ASCII tables follow stdout's encoding
+
+
 1.9.0 (2026-10-29)
 ------------------
 

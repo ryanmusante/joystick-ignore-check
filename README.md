@@ -1,6 +1,6 @@
 # joystick-ignore-check
 
-Version 1.9.0 (2026-10-29). Script: `joystick-ignore-check.py`.
+Version 1.10.0 (2026-11-26). Script: `joystick-ignore-check.py`.
 
 Find keyboards and mice that Linux enumerates as joysticks, and prove a Proton
 game no longer sees them.
@@ -25,14 +25,17 @@ Proton's own `trace:hid` log. It writes nothing.
 Only the launch options count toward coverage. When the session already
 exports the variable (ry-install's `ENV_VARS` does), an INFO row names the
 inherited pairs, and `HINT=` repeats them, because a launch-option value
-replaces the session one.
+replaces the session one. The proton-cachyos checks read the session too:
+each proton-cachyos variable they test, and `WAYLAND_DISPLAY`, counts with this
+session's value when the launch options leave it unset, as a Steam client
+started from the same session passes it on to the game.
 
 ## Requirements
 
 | Component | Requirement                             | Notes |
 |-----------|-----------------------------------------|-------|
 | OS        | Linux with systemd-udev                 | reads `udevadm info --export-db` and sysfs; tested on CachyOS packages (systemd 262) and Ubuntu 24.04 (255) |
-| Python    | >= 3.11                                 | standard library only; tested on 3.11, 3.12, 3.13 and 3.14 |
+| Python    | >= 3.11                                 | standard library only; tested on 3.11, 3.12, 3.13, 3.14 and 3.15 |
 | Steam     | native or Flatpak                       | reads `config/`, `userdata/*/config/` and `logs/` under the Steam root |
 | Proton    | Valve Proton 9 to 11, proton-cachyos 11 | upstream Wine never reads the variable |
 | Optional  | libSDL2 (`sdl2-compat` on Arch)         | host enumeration probe; `--no-probe` skips it |
@@ -56,9 +59,11 @@ put the game in controller mode.
 > [!WARNING]
 > proton-cachyos deletes `SDL_GAMECONTROLLER_IGNORE_DEVICES` before Wine starts
 > in its `sdlinput` mode (`PROTON_USE_SDL`, `PROTON_PREFER_SDL`), and in its
-> `wayland` mode (`PROTON_ENABLE_WAYLAND`, `PROTON_USE_WAYLAND`) unless
-> `PROTON_NO_STEAMINPUT=0` is also set. Valve Proton keeps the variable. The
-> `Proton env filter` check reports both cases.
+> `wayland` mode (`PROTON_ENABLE_WAYLAND`, `PROTON_USE_WAYLAND`) on a Wayland
+> session (`WAYLAND_DISPLAY` set) unless `PROTON_NO_STEAMINPUT=0` is also set.
+> `PROTON_ADD_CONFIG` and `STEAM_COMPAT_CONFIG` can turn either mode on too.
+> Valve Proton keeps the variable. The `Proton env filter` check reports both
+> cases.
 
 ## Modes
 
@@ -73,7 +78,7 @@ put the game in controller mode.
 Diagnostics go to stderr as `key=value` lines; stdout carries the report. The
 probe initializes SDL's joystick subsystem the way any game does. Color needs a
 terminal and is disabled by a non-empty `NO_COLOR` or `TERM=dumb`; the tables
-fall back to ASCII when the locale cannot encode box drawing.
+fall back to ASCII when stdout's encoding cannot encode box drawing.
 
 ## Options
 
@@ -83,7 +88,7 @@ fall back to ASCII when the locale cannot encode box drawing.
 | `--steam-root DIR`  | auto            | Steam directory; tries `~/.local/share/Steam`, `~/.steam/steam`, `~/.steam/root` and both Flatpak paths |
 | `--vendors LIST`    | `3434,362d`     | hex vendor ids to flag (Keychron, Lemokey); names containing keychron, lemokey, keyboard, mouse, numpad or keypad are flagged as well |
 | `--json`            | off             | one JSON object instead of the tables; a run that exits 3, 4 or 5 prints `exit` and `error` |
-| `--debug`           | off             | a `debug=` line per lookup on stderr: udev records, Steam files, compat tool, blacklist, probe output, log candidates |
+| `--debug`           | off             | a `debug=` line per lookup on stderr: udev records, Steam files, compat tool, proton-cachyos modes, blacklist, probe output, log candidates |
 | `--no-probe`        | off             | skip the libSDL2 probe |
 | `--timeout SEC`     | `20`            | limit for each child process, at most 86400 |
 | `--udev-db FILE`    | live `udevadm`  | read a saved `udevadm info --export-db` dump |
@@ -121,7 +126,7 @@ error; an empty `--proton-log` value searches the default places, as a bare
 | `EXCEPT allow-list`       | config  | INFO: `SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT` is set and overrides the ignore list; the `HINT=` line drops flagged pairs from it |
 | `session hint`            | config  | INFO: the session exports the hint and the launch options do not; coverage reads the launch options only |
 | `Steam Input layer`       | config  | Steam Input is disabled for the game, `controller_blacklist` covers every flagged pair, or proton-cachyos runs with `PROTON_NO_STEAMINPUT=1` |
-| `Proton env filter`       | both    | the mapped compat tool, or the logged Proton build, keeps the hint |
+| `Proton env filter`       | both    | the mapped compat tool, or the logged Proton build, keeps the hint; WARN when only a Wayland session would delete it |
 | `libSDL2 probe`           | config  | the host libSDL2 hides every flagged pair under the hint; WARN when it never listed them |
 | `Proton hid trace`        | runtime | the log holds `trace:hid` lines |
 | `winebus flagged devices` | runtime | winebus exposed no flagged pair and ignored at least one; logged pairs from a `--vendors` vendor count as flagged |
@@ -183,8 +188,10 @@ logged, play to the main menu before quitting.
 
 **`Proton env filter` FAIL.** proton-cachyos removed the hint. Drop what the
 row names (`PROTON_USE_SDL`, `PROTON_PREFER_SDL`, or `sdlinput` in
-`STEAM_COMPAT_CONFIG`), set `PROTON_NO_STEAMINPUT=0` in Wayland mode, or run
-the game on Valve Proton.
+`PROTON_ADD_CONFIG` or `STEAM_COMPAT_CONFIG`), set `PROTON_NO_STEAMINPUT=0` in
+Wayland mode, or run the game on Valve Proton. A name marked `session` comes
+from the desktop session: remove it there, or override it in the launch
+options (`PROTON_USE_SDL=0`).
 
 **Steam settings changed but the check still fails.** `localconfig.vdf` can
 lag behind edits made while Steam runs, and the script notes a running

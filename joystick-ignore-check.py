@@ -5,7 +5,7 @@
 # requires-python = ">=3.11"
 # dependencies = []
 # ///
-"""joystick-ignore-check 1.9.0 (2026-10-29): keyboards/mice enumerated as joysticks.
+"""joystick-ignore-check 1.10.0 (2026-11-26): keyboards/mice enumerated as joysticks.
 
 Find input devices that Linux classifies as joysticks but are keyboards or mice
 (Keychron HE firmware builds a joystick interface), verify the per-game SDL
@@ -45,7 +45,7 @@ from typing import TYPE_CHECKING, NoReturn, TextIO
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
-VERSION = "1.9.0"
+VERSION = "1.10.0"
 HINT_VAR = "SDL_GAMECONTROLLER_IGNORE_DEVICES"
 EXCEPT_VAR = "SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT"  # allow-list; wins over HINT_VAR
 # proton-cachyos check_environment() order; a later variable overrides an earlier one
@@ -86,7 +86,7 @@ CONTROL_ESCAPES = {chr(c): f"\\x{c:02x}" for c in (*range(0x20), *range(0x7F, 0x
 }
 SHOW_ESCAPES = str.maketrans(CONTROL_ESCAPES)  # the report; diagnostics also escape \ and "
 LOG_ESCAPES = str.maketrans(CONTROL_ESCAPES | {"\\": "\\\\", '"': '\\"'})
-BOX_ASCII = str.maketrans("╔╤╗╟┼╢╚╧╝║│═─…", "+++++++++||=-~")  # locale without box drawing
+BOX_ASCII = str.maketrans("╔╤╗╟┼╢╚╧╝║│═─…", "+++++++++||=-~")  # stdout charset lacks box drawing
 HIDDEN_CATEGORIES = ("Cf", "Zl", "Zp")  # bidi overrides, zero-width marks, U+2028/U+2029
 VDF_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "v": "\v", "b": "\b", "f": "\f", "a": "\a"}
 BUS_NAMES = {3: "usb", 5: "bluetooth", 6: "virtual", 24: "i2c", 25: "host"}
@@ -555,6 +555,17 @@ def nonzero(value: str | None) -> bool:
     return value is not None and value not in ("", "0")
 
 
+def proton_env(launch: str, var: str) -> str | None:
+    """Value Proton inherits for var: the last launch-option assignment, else this session's."""
+    value = env_value(env_part(launch), var)
+    return os.environ.get(var) if value is None else value
+
+
+def env_label(launch: str, var: str) -> str:
+    """Name a setting for its fix: bare when the launch options set it, else marked session."""
+    return var if env_value(env_part(launch), var) is not None else f"session {var}"
+
+
 def written_pairs(text: str) -> set[Pair]:
     """Every 0xVID/0xPID pair written in text, whatever its case or padding."""
     return {(int(vid, 16), int(pid, 16)) for vid, pid in PAIR_RE.findall(text)}
@@ -732,7 +743,7 @@ def steam_input_row(info: SteamInfo, want: set[Pair]) -> Row:
         return [name, "PASS", "per-app disabled"]
     if info.blacklist is not None and want <= info.blacklist:
         return [name, "PASS", "blacklist covers"]
-    no_si = env_value(env_part(info.launch), "PROTON_NO_STEAMINPUT")
+    no_si = proton_env(info.launch, "PROTON_NO_STEAMINPUT")
     if tool_family(info.compat_tool) == "cachyos" and no_si == "1":  # winebus tests for exactly "1"
         return [name, "PASS", "proton-cachyos PROTON_NO_STEAMINPUT drops the pad"]
     if want & info.seen:
@@ -740,12 +751,21 @@ def steam_input_row(info: SteamInfo, want: set[Pair]) -> Row:
     return [name, "WARN", "not disabled/blacklisted; unseen in controller.txt"]
 
 
-def cachyos_modes(env: str) -> set[str]:
-    """proton-cachyos compat modes: STEAM_COMPAT_CONFIG first, then each option variable."""
-    config = env_value(env, "STEAM_COMPAT_CONFIG") or ""
-    modes = {t.strip().lower() for t in config.split(",") if t.strip()}
+def mode_lists(launch: str) -> tuple[tuple[str, set[str]], ...]:
+    """Option lists proton-cachyos adds before its variables decide, names taken verbatim."""
+    added = (proton_env(launch, "PROTON_ADD_CONFIG") or "").split(",")
+    config = (proton_env(launch, "STEAM_COMPAT_CONFIG") or "").split(",")
+    return (
+        ("PROTON_ADD_CONFIG", {item.split("=", 1)[0] for item in added if item not in ("", "=")}),
+        ("STEAM_COMPAT_CONFIG", {token for token in config if token}),
+    )
+
+
+def cachyos_modes(launch: str) -> set[str]:
+    """proton-cachyos compat modes: the option lists add, then each option variable decides."""
+    modes = {name for _, names in mode_lists(launch) for name in names}
     for var, mode in CACHYOS_MODE_VARS:
-        value = env_value(env, var)
+        value = proton_env(launch, var)
         if value is not None:
             if nonzero(value):
                 modes.add(mode)
@@ -754,31 +774,31 @@ def cachyos_modes(env: str) -> set[str]:
     return modes
 
 
-def mode_sources(env: str, mode: str) -> list[str]:
-    """Name the settings that switch a proton-cachyos mode on, STEAM_COMPAT_CONFIG first."""
-    config = env_value(env, "STEAM_COMPAT_CONFIG") or ""
-    listed = mode in {t.strip().lower() for t in config.split(",")}
+def mode_sources(launch: str, mode: str) -> list[str]:
+    """Name the settings that switch a proton-cachyos mode on, in the order Proton reads them."""
+    lists = [var for var, names in mode_lists(launch) if mode in names]
     options = [
-        var for var, name in CACHYOS_MODE_VARS if name == mode and nonzero(env_value(env, var))
+        var for var, name in CACHYOS_MODE_VARS if name == mode and nonzero(proton_env(launch, var))
     ]
-    return ["STEAM_COMPAT_CONFIG", *options] if listed else options
+    return [env_label(launch, var) for var in (*lists, *options)]
 
 
 def env_filter_row(info: SteamInfo) -> Row:
-    """proton-cachyos deletes the hint in its sdlinput/wayland modes; Valve Proton never does."""
+    """proton-cachyos deletes the hint in sdlinput mode and, on Wayland, in wayland mode."""
     name, tool = "Proton env filter", info.compat_tool
     family = tool_family(tool) if tool else "unknown"
     if family == "valve":
         return [name, "PASS", f"{tool}: Valve Proton keeps the hint"]
     if family != "cachyos":
         return [name, "INFO", f"{tool or 'tool unknown'}: unverified; use --proton-log"]
-    env = env_part(info.launch)
-    modes = cachyos_modes(env)
+    modes = cachyos_modes(info.launch)
     if "sdlinput" in modes:
-        sources = ",".join(mode_sources(env, "sdlinput"))
+        sources = ",".join(mode_sources(info.launch, "sdlinput"))
         return [name, "FAIL", f"sdlinput deletes hint: drop {sources}"]
-    no_si = env_value(env, "PROTON_NO_STEAMINPUT")
+    no_si = proton_env(info.launch, "PROTON_NO_STEAMINPUT")
     if "wayland" in modes and (no_si is None or nonzero(no_si)):
+        if proton_env(info.launch, "WAYLAND_DISPLAY") is None:  # Proton tests presence only
+            return [name, "WARN", "wayland deletes hint on Wayland; WAYLAND_DISPLAY unset here"]
         verb = "add" if no_si is None else "set"
         return [name, "FAIL", f"wayland deletes hint: {verb} PROTON_NO_STEAMINPUT=0"]
     return [name, "PASS", f"{tool}: no hint-dropping mode set"]
@@ -960,7 +980,7 @@ def runtime_filter_row(trace: ProtonTrace) -> Row:
     if "sdlinput" in opts:
         return [name, "FAIL", "proton-cachyos sdlinput deleted the hint"]
     if "wayland" in opts:
-        return [name, "WARN", "wayland: hint deleted unless PROTON_NO_STEAMINPUT=0"]
+        return [name, "WARN", "wayland: hint deleted on Wayland unless PROTON_NO_STEAMINPUT=0"]
     return [name, "PASS", "proton-cachyos: no hint-dropping mode"]
 
 
@@ -1336,6 +1356,7 @@ def run_config(args: argparse.Namespace, devs: list[Dev], want: set[Pair]) -> Re
     if info.steam_running:
         log(note="Steam is running; localconfig.vdf can lag UI edits until Steam exits")
     rep.info = info
+    dbg(enabled=args.debug, cachyos_modes=",".join(sorted(cachyos_modes(info.launch))) or "none")
     rep.hint = recommend(info.launch, want)
     rep.rows = [*hint_rows(info.launch, want), steam_input_row(info, want), env_filter_row(info)]
     if not args.no_probe:
