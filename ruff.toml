@@ -1,5 +1,4 @@
-# Lint and format settings for joystick-ignore-check.py:
-# `ruff check joystick-ignore-check.py`, `ruff format joystick-ignore-check.py`.
+# Run ruff check . and ruff format --check . from the project root.
 line-length = 100
 target-version = "py311"
 
@@ -10,3 +9,7 @@ ignore = [
     "D203",    # docstring layout follows D211 (no blank line before a class docstring)
     "D213",    # and D212 (summary on the first line)
 ]
+
+[lint.per-file-ignores]
+# The suite uses standard-library unittest assertions, including under python -O.
+"tests/*.py" = ["PT009", "PT027"]

@@ -5,37 +5,40 @@
 # requires-python = ">=3.11"
 # dependencies = []
 # ///
-"""joystick-ignore-check 1.10.0 (2026-11-26): keyboards/mice enumerated as joysticks.
+"""joystick-ignore-check 1.11.1 (2026-12-12).
 
-Find input devices that Linux classifies as joysticks but are keyboards or mice
-(Keychron HE firmware builds a joystick interface), verify the per-game SDL
-ignore hint that keeps a Proton game out of controller mode, and prove the
-result from Proton's own winebus trace. Proton family only (Valve Proton,
-proton-cachyos); upstream Wine never reads the variable. Writes no files; the
-optional libSDL2 probe initializes SDL's joystick subsystem the way any game
-does (--no-probe skips it).
+Identify joystick nodes that may belong to a keyboard or mouse. Check stored
+Steam settings or inspect winebus evidence in a PROTON_LOG=+hid log. A trace
+cannot establish what a game used. No settings are changed. The optional
+host SDL2 probe initializes joystick support. Use --no-probe to skip it.
 
-Modes: default = Steam config check | --proton-log = runtime proof from a
-       PROTON_LOG=+hid run | --hint = paste line only | --dry-run = plan only
-Exit: 0 pass/none/dry-run | 1 check failed (or --hint with nothing flagged)
-      | 2 usage | 3 udevadm missing/failed/timed out, or --udev-db unreadable
-      | 4 no Steam root with userdata/, or localconfig.vdf unreadable
-      | 5 Proton log not found or unreadable | 130 SIGINT
+Exit codes
+  0  PASS, NONE, a generated hint or a dry run
+  1  FAIL, INCONCLUSIVE or no usable hint
+  2  invalid arguments
+  3  udev or device identity error
+  4  Steam configuration or account error
+  5  missing, unreadable, changing, ambiguous or mismatched Proton log
+130  interrupted
 """
 
 from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import io
 import json
 import math
 import os
 import re
+import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import unicodedata
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from itertools import accumulate, takewhile
@@ -45,7 +48,7 @@ from typing import TYPE_CHECKING, NoReturn, TextIO
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
-VERSION = "1.10.0"
+VERSION = "1.11.1"
 HINT_VAR = "SDL_GAMECONTROLLER_IGNORE_DEVICES"
 EXCEPT_VAR = "SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT"  # allow-list; wins over HINT_VAR
 # proton-cachyos check_environment() order; a later variable overrides an earlier one
@@ -69,13 +72,18 @@ EXIT_SIGINT = 130
 CELL_MAX = 64
 STDERR_TAIL = 200
 ACCOUNT_MASK = 0xFFFFFFFF  # SteamID64 -> userdata/<account id>
-MAX_ID = 0xFFFF  # USB/HID vendor and product ids are 16-bit
+# Public universe, individual account, default desktop instance (CSteamID).
+STEAM_USER_BASE = (1 << 56) | (1 << 52) | (1 << 32)
+PRODUCT_FIELDS = 4  # input PRODUCT uses bus/vendor/product/version
+MAX_VDF_DEPTH = 128
 MAX_APPID = 0xFFFFFFFF  # AppId_t is a uint32; 0 is k_uAppIdInvalid
 STEAM_VIRTUAL_PAD = (0x28DE, 0x11FF)
 # winebus creates these for Wine's own mouse and keyboard, not for a host device
 WINE_INPUT = {(0x845E, 0x0001): "wine-mouse", (0x845E, 0x0002): "wine-keyboard"}
 VIRTUAL_TEXT = "detected steam input virtual controller"
-SESSION_MARK = "=" * 22  # brackets the session header; a new session is MARK + "Proton:"
+SESSION_MARK = "=" * 22  # Brackets the header and CachyOS environment section.
+# The misspelling is part of Proton 9's Wine source.
+SDL_DEFER = "deffering steam input virtual controller to a different backend"
 NAME_RE = re.compile(r"keychron|lemokey|keyboard|mouse|numpad|keypad", re.IGNORECASE)
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 # every control character becomes an escape: a value cannot split a line or drive the terminal
@@ -86,60 +94,75 @@ CONTROL_ESCAPES = {chr(c): f"\\x{c:02x}" for c in (*range(0x20), *range(0x7F, 0x
 }
 SHOW_ESCAPES = str.maketrans(CONTROL_ESCAPES)  # the report; diagnostics also escape \ and "
 LOG_ESCAPES = str.maketrans(CONTROL_ESCAPES | {"\\": "\\\\", '"': '\\"'})
-BOX_ASCII = str.maketrans("╔╤╗╟┼╢╚╧╝║│═─…", "+++++++++||=-~")  # stdout charset lacks box drawing
-HIDDEN_CATEGORIES = ("Cf", "Zl", "Zp")  # bidi overrides, zero-width marks, U+2028/U+2029
+BOX_GLYPHS = "╔╤╗╟┼╢╚╧╝║│═─…"
+BOX_ASCII = str.maketrans(BOX_GLYPHS, "+++++++++||=-~")
+HIDDEN_CATEGORIES = ("Cf", "Zl", "Zp", "Cs")  # bidi overrides, zero-width marks, U+2028/U+2029
 VDF_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "v": "\v", "b": "\b", "f": "\f", "a": "\a"}
 BUS_NAMES = {3: "usb", 5: "bluetooth", 6: "virtual", 24: "i2c", 25: "host"}
 STEAM_ROOTS = (
     "~/.local/share/Steam",
     "~/.steam/steam",
     "~/.steam/root",
+    "~/.steam/debian-installation",
+    "~/.local/share/steam",
+    "~/.var/app/com.valvesoftware.Steam/.local/share/steam",
+    "~/.var/app/com.valvesoftware.Steam/data/steam",
     "~/.var/app/com.valvesoftware.Steam/.local/share/Steam",
     "~/.var/app/com.valvesoftware.Steam/data/Steam",
 )
 FLATPAK_HOME = "~/.var/app/com.valvesoftware.Steam"  # Flatpak --persist=. home
-SDL_LIB_PATHS = (
-    "/usr/lib/libSDL2-2.0.so.0",
-    "/usr/lib64/libSDL2-2.0.so.0",
-    "/usr/lib/x86_64-linux-gnu/libSDL2-2.0.so.0",
-)
-VDF_TOKEN = re.compile(r'"((?:\\.|[^"\\])*)"|(\{)|(\})|//[^\n]*|(\S+)')
-PAIR_RE = re.compile(r"0x([0-9a-f]{1,4})/0x([0-9a-f]{1,4})", re.IGNORECASE)
-HEX16_RE = re.compile(r"[0-9a-fA-F]{1,4}")  # one 16-bit id: no sign, 0x, _ or overflow
-HINT_ASSIGN_RE = re.compile(
-    rf"\s*(?<![A-Za-z0-9_]){re.escape(HINT_VAR)}=(?:\"[^\"]*\"|'[^']*'|\S*)"
-)
-EXCEPT_ASSIGN_RE = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(EXCEPT_VAR)}=(\"[^\"]*\"|'[^']*'|\S*)")
-TOKEN_RE = re.compile(r"0x[0-9a-f]+/0x[0-9a-f]+", re.IGNORECASE)
-CANON_RE = re.compile(r"0x[0-9a-fA-F]{4}/0x[0-9a-fA-F]{4}")  # SDL needs lowercase 0x
-BLACKLIST_RE = re.compile(r'"controller_blacklist"\s+"([^"]*)"')
+VDF_TOKEN = re.compile(r'\s+|//[^\n]*|"((?:\\.|[^"\\])*)"|(\{)|(\})|([^\s{}"]+)')
+PAIR_RE = re.compile(r"0x([0-9a-fA-F]{4})/0x([0-9a-fA-F]{4})")
+HEX16_RE = re.compile(r"[0-9a-fA-F]{1,4}")
+EVENT_RE = re.compile(r"/dev/input/(event[0-9]+)")
+INPUT_RE = re.compile(r"input[0-9]+")
+STEAM_PATH = ("software", "valve", "steam")
+LOCAL = ("userlocalconfigstore",)
+INSTALL = ("installconfigstore",)
 BLACKLIST_PAIR_RE = re.compile(r"\s*([0-9a-f]{1,4})/([0-9a-f]{1,4})\s*", re.IGNORECASE)
 # Linux controller.txt puts "type: vvvv pppp" on the line after "Local Device Found"
 SEEN_RE = re.compile(
-    r"Local Device Found[^\n]*?(?:\n[^\n]*?)?\btype:\s*([0-9a-f]{1,4})\s+([0-9a-f]{1,4})",
+    r"Local Device Found[^\n]*?(?:\n[^\n]*?)?\btype:\s*([0-9a-f]{1,4})[ \t]+([0-9a-f]{1,4})\b",
     re.IGNORECASE,
 )
 PROBE_DEV_RE = re.compile(r"^DEV ([0-9a-f]{4}) ([0-9a-f]{4}) (.*)$")
-TRACE_RE = re.compile(r"trace:hid:(\w+) (.*)")
-DESC_RE = re.compile(r"\{vid ([0-9a-f]{4}), pid ([0-9a-f]{4}),.*?is_gamepad (\d)")
-SDL_ADD_RE = re.compile(r"(?:controller|joystick) id -?\d+")
-PROTON_VER_RE = re.compile(r"^Proton: (.+)$")
+TRACE_RE = re.compile(
+    r"^(?:(?: {0,2}[0-9]+\.[0-9]{3}(?:[0-9]{3})?:)?(?:[0-9a-fA-F]{4,8}:){1,2})?"
+    r"trace:hid:(\w+)[ \t]+(.*)"
+)
+DESC_RE = re.compile(
+    r"\{vid ([0-9a-f]{4}), pid ([0-9a-f]{4}), version [0-9a-f]{4}, "
+    r"input -?[0-9]+, uid [0-9a-f]{8}, is_gamepad [01]"
+    r"(?:, is_hidraw [01], bus_type [0-9]+)?\}",
+    re.IGNORECASE,
+)
+SDL_ADD_RE = re.compile(r"(?:controller|joystick) id -?\d+\b")
+CREATED_RE = re.compile(
+    r"creating (?:non-)?hidraw device ([0-9a-f]{4}):([0-9a-f]{4}) with usages "
+    r"([0-9a-f]{4}):([0-9a-f]{4})\b",
+    re.IGNORECASE,
+)
+EVDEV_RE = re.compile(r'(?:evdev|hidraw) "[^"]+": (.*)')
+GAME_ID_RE = re.compile(r"SteamGameId:\s*([0-9]{1,20})")
+PROTON_VER_RE = re.compile(r"^Proton:[ \t]*(.*)$")
 OPTIONS_RE = re.compile(r"^Options: (.*)$")
 OPTION_NAME_RE = re.compile(r"'([^']+)'")  # names inside the logged set repr
 WINEDEBUG_RE = re.compile(r"^Effective WINEDEBUG: (.*)$")
 HID_CHANNEL_RE = re.compile(r"(?:^|,)\s*(?:trace)?\+(?:hid|all)\s*(?:,|$)")
-VALVE_BUILD_RE = re.compile(r"\d+ (?:proton|experimental)-")
+CACHY_TOOL_RE = re.compile(r"proton-cachyos(?:-slr|-native)?")
+VALVE_TOOL_RE = re.compile(r"proton_(?:[0-9]+(?:_[0-9]+)?|experimental|hotfix)")
 PROBE = r"""
-import ctypes, ctypes.util, sys
+import ctypes, sys
 sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
 SDL_INIT_JOYSTICK_AND_GAMECONTROLLER = 0x2200
-lib = ctypes.util.find_library("SDL2") or "libSDL2-2.0.so.0"
+lib = "libSDL2-2.0.so.0"
 try:
     sdl = ctypes.CDLL(lib)
 except OSError:
     print("NOLIB"); sys.exit(0)
 sdl.SDL_Init.argtypes = [ctypes.c_uint32]; sdl.SDL_Init.restype = ctypes.c_int
-sdl.SDL_NumJoysticks.restype = ctypes.c_int
+sdl.SDL_Quit.argtypes = []; sdl.SDL_Quit.restype = None
+sdl.SDL_NumJoysticks.argtypes = []; sdl.SDL_NumJoysticks.restype = ctypes.c_int
 sdl.SDL_JoystickNameForIndex.argtypes = [ctypes.c_int]
 sdl.SDL_JoystickNameForIndex.restype = ctypes.c_char_p
 sdl.SDL_JoystickGetDeviceVendor.argtypes = [ctypes.c_int]
@@ -148,13 +171,29 @@ sdl.SDL_JoystickGetDeviceProduct.argtypes = [ctypes.c_int]
 sdl.SDL_JoystickGetDeviceProduct.restype = ctypes.c_uint16
 if sdl.SDL_Init(SDL_INIT_JOYSTICK_AND_GAMECONTROLLER) != 0:
     print("INITFAIL"); sys.exit(0)
-print("LIB", lib)
-for i in range(sdl.SDL_NumJoysticks()):
-    name = (sdl.SDL_JoystickNameForIndex(i) or b"?").decode(errors="replace")
-    name = name.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r")
-    print("DEV", f"{sdl.SDL_JoystickGetDeviceVendor(i):04x}",
-          f"{sdl.SDL_JoystickGetDeviceProduct(i):04x}", name)
-sdl.SDL_Quit()
+lock = getattr(sdl, "SDL_LockJoysticks", None)
+unlock = getattr(sdl, "SDL_UnlockJoysticks", None)
+can_lock = lock is not None and unlock is not None
+if can_lock:
+    lock.argtypes = unlock.argtypes = []
+    lock.restype = unlock.restype = None
+    lock()
+try:
+    count = sdl.SDL_NumJoysticks()
+    if count < 0:
+        print("ENUMFAIL")
+        sys.exit(0)
+    print("LIB", lib)
+    for i in range(count):
+        name = (sdl.SDL_JoystickNameForIndex(i) or b"?").decode(errors="replace")
+        name = name.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r")
+        print("DEV", f"{sdl.SDL_JoystickGetDeviceVendor(i):04x}",
+              f"{sdl.SDL_JoystickGetDeviceProduct(i):04x}", name)
+finally:
+    if can_lock:
+        unlock()
+    sdl.SDL_Quit()
+print("END", count)
 """
 
 Pair = tuple[int, int]
@@ -178,12 +217,12 @@ class UsageParser(argparse.ArgumentParser):
         """Print the usage line and the error, then exit EXIT_USAGE."""
         if sys.stderr is not None:  # print_usage(None) would write to stdout
             self.print_usage(sys.stderr)
-        self.exit(EXIT_USAGE, f"{self.prog}: error: {message}\n")
+        self.exit(EXIT_USAGE, f"{self.prog}: error: {shown(message)}\n")
 
 
 @dataclass
 class Dev:
-    """One joystick-class evdev node and the ids SDL matches against."""
+    """One joystick-class evdev node and a candidate vendor/product identity."""
 
     node: str
     vid: int
@@ -191,6 +230,7 @@ class Dev:
     bus: str
     name: str
     flagged: bool
+    source: str = "unknown"
 
     @property
     def pair(self) -> Pair:
@@ -230,6 +270,17 @@ class ProtonTrace:
     ignored: set[Pair] = field(default_factory=set)
     exposed: dict[Pair, str] = field(default_factory=dict)
     virtual: bool = False
+    virtual_ignored: bool = False
+    game_id: str = ""
+    candidates: set[Pair] = field(default_factory=set)
+    created: set[Pair] = field(default_factory=set)
+    header_complete: bool = False
+    incomplete_events: bool = False
+
+    @property
+    def identified(self) -> bool:
+        """Require a full header around the selected game's ID and build."""
+        return self.header_complete and bool(self.proton and self.game_id)
 
 
 @dataclass
@@ -301,38 +352,31 @@ def hex16(text: str | None) -> int | None:
     return int(value, 16) if HEX16_RE.fullmatch(value) else None
 
 
-def hex_or_zero(text: str | None) -> int:
-    """Parse a udev hex id; malformed or empty input yields 0 instead of a crash."""
-    return hex16(text) or 0
-
-
-def read_hex(path: Path) -> int | None:
-    """Read a sysfs 16-bit hex attribute; None when unreadable or malformed."""
-    try:
-        return hex16(path.read_text(encoding="utf-8", errors="replace"))
-    except OSError:
-        return None
-
-
-def getci(pairs: dict[str, str], key: str) -> str | None:
-    """Case-insensitive lookup; Steam's KeyValues keys are case-insensitive."""
-    return next((v for k, v in pairs.items() if k.lower() == key.lower()), None)
+def read_bytes(path: Path) -> bytes:
+    """Read a regular input file. Reject FIFOs and device nodes before opening them."""
+    if not is_file(path):
+        raise OSError(errno.EINVAL, "expected a readable regular file", str(path))
+    return path.read_bytes()
 
 
 def run_command(
     argv: list[str], timeout: float, env: dict[str, str] | None = None
 ) -> subprocess.CompletedProcess[str]:
     """Run argv without a shell, stdin closed, output captured as UTF-8, bounded by timeout."""
-    return subprocess.run(  # noqa: S603
+    run = subprocess.run(  # noqa: S603
         argv,
         capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
         check=False,
         timeout=timeout,
         stdin=subprocess.DEVNULL,
         env=env,
+    )
+    # Text mode would turn a bare CR in a device name into a new property.
+    return subprocess.CompletedProcess(
+        run.args,
+        run.returncode,
+        run.stdout.decode(errors="replace"),
+        run.stderr.decode(errors="replace"),
     )
 
 
@@ -340,7 +384,7 @@ def udev_db(source: Path | None, timeout: float) -> str:
     """Return the udev database text from a saved dump or from udevadm."""
     if source is not None:
         try:
-            return source.read_text(encoding="utf-8", errors="replace")
+            return read_bytes(source).decode(errors="replace")
         except OSError as exc:
             raise CheckError(
                 EXIT_UDEV, error="cannot read udev db", path=source, reason=exc.strerror
@@ -375,36 +419,128 @@ def parse_record(block: str) -> dict[str, str]:
         line = ANSI_RE.sub("", raw.rstrip("\r"))
         if line.startswith("E: ") and "=" in line:
             key, val = line.removeprefix("E: ").split("=", 1)
-            rec[key] = val
+            if key in rec and key != "P" and rec[key] != val:
+                raise CheckError(EXIT_UDEV, error="conflicting udev property", key=key)
+            if key != "P":
+                rec[key] = val
         elif line.startswith("P: "):
+            if "P" in rec:
+                raise CheckError(EXIT_UDEV, error="multiple device paths in udev record")
             rec["P"] = line.removeprefix("P: ")
+    path = rec.get("P") or rec.get("DEVPATH", "")
+    if path and (not path.startswith("/") or rec.get("DEVPATH", path) != path):
+        raise CheckError(EXIT_UDEV, error="invalid or conflicting udev path", path=path)
     return rec
 
 
+def event_parent(rec: dict[str, str], event: str) -> str:
+    """Only use the matching inputN directory from an absolute /devices path."""
+    raw = rec.get("P") or rec.get("DEVPATH", "")
+    if not raw:
+        return ""
+    path = Path(raw)
+    if (
+        not raw.startswith("/devices/")
+        or ".." in path.parts
+        or path.name != event
+        or not INPUT_RE.fullmatch(path.parent.name)
+    ):
+        raise CheckError(EXIT_UDEV, error="invalid event path in udev data", path=raw)
+    return str(path.parent)
+
+
+def attribute(sysfs: Path | None, parent: str, leaf: str) -> str:
+    """Read only regular files below the resolved sysfs directory, including final links."""
+    if sysfs is None or not parent:
+        return ""
+    try:
+        root = sysfs.resolve(strict=True)
+        path = (root / parent.lstrip("/") / leaf).resolve(strict=True)
+        if path.is_relative_to(root):
+            return read_bytes(path).decode(errors="replace").rstrip("\n")
+    except (OSError, RuntimeError, ValueError):
+        return ""
+    return ""
+
+
+def input_product(props: dict[str, str], rec: dict[str, str]) -> tuple[int, int, int, int] | None:
+    """Validate bus/vendor/product/version on both input records before using either."""
+    selected = None
+    for entry in (props, rec):
+        if "PRODUCT" not in entry:
+            continue
+        fields = entry["PRODUCT"].split("/")
+        if len(fields) != PRODUCT_FIELDS or any(hex16(part) is None for part in fields):
+            raise CheckError(EXIT_UDEV, error="malformed input PRODUCT", node=rec["DEVNAME"])
+        bus, vid, pid, version = (int(part, 16) for part in fields)
+        current = (bus, vid, pid, version)
+        if selected is not None and selected != current:
+            raise CheckError(EXIT_UDEV, error="conflicting input PRODUCT", node=rec["DEVNAME"])
+        selected = current
+    return selected
+
+
+def device_ids(
+    sysfs: Path | None,
+    parent: str,
+    props: dict[str, str],
+    rec: dict[str, str],
+) -> tuple[Pair, int | None, str]:
+    """Require consistent input identities while allowing a receiver's USB IDs to differ."""
+    product = input_product(props, rec)
+    vid = hex16(attribute(sysfs, parent, "id/vendor"))
+    pid = hex16(attribute(sysfs, parent, "id/product"))
+    bus = hex16(attribute(sysfs, parent, "id/bustype"))
+    if product:
+        observed = (bus, vid, pid, hex16(attribute(sysfs, parent, "id/version")))
+        if any(a is not None and a != b for a, b in zip(observed, product, strict=True)):
+            raise CheckError(
+                EXIT_UDEV, error="sysfs conflicts with input PRODUCT", node=rec["DEVNAME"]
+            )
+        if vid is None or pid is None:
+            return (product[1], product[2]), product[0], "input PRODUCT"
+        bus = product[0]
+    if vid is not None and pid is not None:
+        return (vid, pid), bus, "sysfs"
+    vid, pid = hex16(rec.get("ID_VENDOR_ID")), hex16(rec.get("ID_MODEL_ID"))
+    if vid is None or pid is None:
+        raise CheckError(EXIT_UDEV, error="incomplete joystick IDs", node=rec["DEVNAME"])
+    return (vid, pid), None, "udev"
+
+
 def device_from_record(
-    rec: dict[str, str], sysfs: Path, vendors: set[int], *, debug: bool
+    rec: dict[str, str],
+    parents: dict[str, dict[str, str]],
+    sysfs: Path | None,
+    vendors: set[int],
+    *,
+    debug: bool,
 ) -> Dev | None:
-    """Build a Dev for a joystick-class event node; ids come from sysfs, else udev."""
+    """Build a device from a joystick-class event and its input parent."""
     node = rec.get("DEVNAME", "")
-    if rec.get("ID_INPUT_JOYSTICK") != "1" or not node.startswith("/dev/input/event"):
+    if rec.get("ID_INPUT_JOYSTICK") != "1":
         return None
-    # the event node's parent inputN dir carries the ids SDL matches against
-    parent = (sysfs / rec.get("P", "").lstrip("/")).parent
-    vid = read_hex(parent / "id" / "vendor")
-    pid = read_hex(parent / "id" / "product")
-    source = ("udev", "mixed", "sysfs")[(vid is not None) + (pid is not None)]  # ids from sysfs
-    if vid is None:
-        vid = hex_or_zero(rec.get("ID_VENDOR_ID"))
-    if pid is None:
-        pid = hex_or_zero(rec.get("ID_MODEL_ID"))
-    bustype = read_hex(parent / "id" / "bustype")
+    match = EVENT_RE.fullmatch(node)
+    if not match:
+        location = rec.get("P") or rec.get("DEVPATH", "")
+        if node.startswith("/dev/input/event") or re.search(r"/event[0-9]+$", location):
+            raise CheckError(EXIT_UDEV, error="invalid event node", node=node)
+        return None
+    parent = event_parent(rec, match[1])
+    props = parents.get(parent, {})
+    if props.get("SUBSYSTEM", "input") != "input":
+        raise CheckError(EXIT_UDEV, error="invalid input parent subsystem", node=node)
+    (vid, pid), bustype, source = device_ids(sysfs, parent, props, rec)
     bus = BUS_NAMES.get(bustype, rec.get("ID_BUS", f"bus{bustype:#x}" if bustype else "?"))
-    name = rec.get("NAME", "").strip('"') or rec.get("ID_MODEL", "?")
-    with contextlib.suppress(OSError):
-        name = (parent / "name").read_text(encoding="utf-8", errors="replace").strip() or name
+    name = (
+        attribute(sysfs, parent, "name")
+        or props.get("NAME", "").strip('"')
+        or rec.get("NAME", "").strip('"')
+        or rec.get("ID_MODEL", "?")
+    )
     flagged = vid in vendors or bool(NAME_RE.search(name))
     dbg(enabled=debug, udev=node, ids=source, vid=f"{vid:04x}", pid=f"{pid:04x}", flagged=flagged)
-    return Dev(node, vid, pid, bus, name, flagged)
+    return Dev(node, vid, pid, bus, name, flagged, source)
 
 
 def node_key(dev: Dev) -> list[tuple[int, str]]:
@@ -413,11 +549,43 @@ def node_key(dev: Dev) -> list[tuple[int, str]]:
     return [(len(part), part) if i % 2 else (0, part) for i, part in enumerate(parts)]
 
 
-def joystick_devices(text: str, sysfs: Path, vendors: set[int], *, debug: bool) -> list[Dev]:
-    """All joystick-class event nodes in the udev dump, sorted by node."""
-    blocks = re.split(r"\n\s*\n", text)
-    devs = [device_from_record(parse_record(b), sysfs, vendors, debug=debug) for b in blocks]
-    return sorted((d for d in devs if d is not None), key=node_key)
+def input_parents(records: list[dict[str, str]]) -> dict[str, dict[str, str]]:
+    """Validate all event nodes before filtering and index their input parents."""
+    parents = {}
+    nodes = set()
+    for rec in records:
+        path = rec.get("P") or rec.get("DEVPATH")
+        if (not path and not rec.get("DEVNAME")) or rec.keys() == {"P"}:
+            raise CheckError(EXIT_UDEV, error="invalid or truncated udev record")
+        node = rec.get("DEVNAME", "")
+        if EVENT_RE.fullmatch(node):
+            if node in nodes:
+                raise CheckError(EXIT_UDEV, error="duplicate event node", node=node)
+            nodes.add(node)
+            if rec.get("SUBSYSTEM", "input") != "input":
+                raise CheckError(EXIT_UDEV, error="invalid event subsystem", node=node)
+            if rec.get("ID_INPUT_JOYSTICK", "0") not in ("0", "1"):
+                raise CheckError(EXIT_UDEV, error="invalid ID_INPUT_JOYSTICK", node=node)
+        if path and INPUT_RE.fullmatch(Path(path).name):
+            if path in parents:
+                raise CheckError(EXIT_UDEV, error="duplicate input parent", path=path)
+            parents[path] = rec
+    return parents
+
+
+def joystick_devices(text: str, sysfs: Path | None, vendors: set[int], *, debug: bool) -> list[Dev]:
+    """Index input parents independently of record order. Preserve embedded carriage returns."""
+    if "\0" in text:
+        raise CheckError(EXIT_UDEV, error="NUL byte in udev data")
+    blocks = re.split(r"\n(?:[ \t]*\n)+", text.replace("\r\n", "\n").removeprefix("\ufeff"))
+    records = [parse_record(b) for b in blocks if b.strip()]
+    if not records:
+        raise CheckError(EXIT_UDEV, error="empty udev export")
+    parents = input_parents(records)
+    devs = [
+        d for r in records if (d := device_from_record(r, parents, sysfs, vendors, debug=debug))
+    ]
+    return sorted(devs, key=node_key)
 
 
 def user_path(text: str) -> Path:
@@ -425,12 +593,12 @@ def user_path(text: str) -> Path:
     return Path(os.path.expanduser(text))  # noqa: PTH111
 
 
-def mtime_or_zero(path: Path) -> float:
-    """Modification time, or 0 when the file vanished or cannot be stat'ed."""
+def mtime_or_zero(path: Path) -> int:
+    """Nanosecond modification time or zero if metadata is unavailable."""
     try:
-        return path.stat().st_mtime
+        return path.stat().st_mtime_ns
     except OSError:
-        return 0.0
+        return 0
 
 
 def is_dir(path: Path) -> bool:
@@ -450,197 +618,343 @@ def is_file(path: Path) -> bool:
 
 
 def find_steam_root(override: str | None, *, debug: bool) -> Path | None:
-    """First candidate Steam directory that has a userdata/ subtree."""
+    """Find a single Steam installation, resolving aliases before checking ambiguity."""
+    candidates: list[Path] = []
     for cand in [override] if override else list(STEAM_ROOTS):
         path = user_path(cand)
         found = is_dir(path / "userdata")
         dbg(enabled=debug, steam_root_candidate=path, userdata=found)
         if found:
-            return path.resolve()
-    return None
+            with contextlib.suppress(OSError, RuntimeError):
+                root = path.resolve(strict=True)
+                if root not in candidates:
+                    candidates.append(root)
+    if len(candidates) > 1:
+        raise CheckError(
+            EXIT_STEAM,
+            error="multiple Steam roots, select --steam-root",
+            roots=", ".join(map(str, candidates)),
+        )
+    return candidates[0] if candidates else None
 
 
 def read_optional(path: Path) -> str | None:
     """File text, or None when it is missing or unreadable."""
     try:
-        return path.read_text(encoding="utf-8", errors="replace")
+        return read_bytes(path).decode(errors="replace")
     except OSError:
         return None
 
 
+VdfPath = tuple[str, ...]
+
+
+class Vdf(dict[VdfPath, dict[str, set[str]]]):
+    """Keep duplicate blocks visible without rejecting unrelated client data."""
+
+    def __init__(self) -> None:
+        """Start with an unnamed document root."""
+        super().__init__({(): {}})
+        self.repeated: set[VdfPath] = set()
+
+    def add_block(self, path: VdfPath) -> None:
+        """Track repeated blocks even if their scalar keys do not overlap."""
+        if path in self:
+            self.repeated.add(path)
+        self.setdefault(path, {})
+
+    def check_path(self, path: VdfPath) -> None:
+        """Reject repeated blocks and scalar ancestors along the path in use."""
+        for depth, key in enumerate(path):
+            if path[: depth + 1] in self.repeated or key in self.get(path[:depth], {}):
+                raise CheckError(EXIT_STEAM, error="ambiguous Steam block", block="/".join(path))
+
+
 def vdf_unescape(value: str) -> str:
-    r"""Decode KeyValues escapes: \n, \t and the other C letters; any other \x is x."""
-    return re.sub(r"\\(.)", lambda m: VDF_ESCAPES.get(m[1], m[1]), value, flags=re.DOTALL)
+    """Decode known escapes, preserving unknown ones literally."""
+    escapes = {**VDF_ESCAPES, '"': '"', "\\": "\\"}
+    return re.sub(r"\\(.)", lambda m: escapes.get(m[1], m[0]), value)
 
 
-def vdf_blocks(text: str, parent: str) -> list[tuple[str, dict[str, str]]]:
-    """Every block whose parent key is `parent` (any depth), with its own top-level pairs."""
-    stack: list[str] = []
-    pending: str | None = None
-    open_blocks: list[tuple[int, str, dict[str, str]]] = []
-    found: list[tuple[str, dict[str, str]]] = []
-    for match in VDF_TOKEN.finditer(text):
+def parse_vdf(text: str, root: VdfPath) -> Vdf:
+    """Parse the text KeyValues subset Steam uses. Keep case-folded paths and duplicates."""
+    text = text.removeprefix("\ufeff")
+    blocks = Vdf()
+    stack: VdfPath = ()
+    pending = None
+    pos = 0
+    while pos < len(text):
+        match = VDF_TOKEN.match(text, pos)
+        if match is None:
+            raise CheckError(EXIT_STEAM, error="malformed KeyValues token", offset=pos)
+        pos = match.end()
         quoted, opener, closer, bare = match.groups()
         if opener:
-            stack.append(pending or "")
+            if not pending or len(stack) >= MAX_VDF_DEPTH:
+                raise CheckError(EXIT_STEAM, error="invalid KeyValues block", offset=pos)
+            stack += (pending.lower(),)
+            blocks.add_block(stack)
             pending = None
-            if len(stack) > 1 and stack[-2].lower() == parent.lower():
-                open_blocks.append((len(stack), stack[-1], {}))
         elif closer:
-            if open_blocks and open_blocks[-1][0] == len(stack):
-                _, key, pairs = open_blocks.pop()
-                found.append((key, pairs))
-            if stack:
-                stack.pop()
-            pending = None
+            if not stack or pending is not None:
+                raise CheckError(EXIT_STEAM, error="unexpected KeyValues closing brace", offset=pos)
+            stack = stack[:-1]
         elif quoted is not None or bare is not None:
             token = vdf_unescape(quoted) if quoted is not None else bare
             if pending is None:
                 pending = token
             else:
-                if open_blocks and open_blocks[-1][0] == len(stack):
-                    open_blocks[-1][2][pending] = token
+                blocks[stack].setdefault(pending.lower(), set()).add(token)
                 pending = None
-    return found
+    if stack or pending is not None or root not in blocks or "\0" in text:
+        raise CheckError(EXIT_STEAM, error="invalid or truncated KeyValues", expected=root[0])
+    blocks.check_path(root)
+    return blocks
 
 
-def app_nodes(text: str, appid: str) -> list[dict[str, str]]:
-    """Every "<appid>" block under any "apps" key (LaunchOptions and Steam Input live apart)."""
-    return [pairs for key, pairs in vdf_blocks(text, "apps") if key == appid]
+def setting(data: Vdf, path: VdfPath, key: str) -> str | None:
+    """Refuse conflicting values for the same setting instead of guessing their precedence."""
+    data.check_path(path)
+    values = data.get(path, {}).get(key.lower(), set())
+    if len(values) > 1 or (*path, key.lower()) in data:
+        raise CheckError(
+            EXIT_STEAM, error="ambiguous Steam setting", setting="/".join((*path, key))
+        )
+    return next(iter(values), None)
+
+
+def load_vdf(path: Path, root: VdfPath) -> Vdf:
+    """Report missing, undecodable or malformed files with the exact path."""
+    try:
+        return parse_vdf(read_bytes(path).decode(), root)
+    except (OSError, UnicodeError) as exc:
+        raise CheckError(
+            EXIT_STEAM, error="cannot read Steam settings", path=path, reason=str(exc)
+        ) from exc
+    except CheckError as exc:
+        exc.kv["path"] = path
+        raise
+
+
+def optional_vdf(path: Path, root: VdfPath) -> Vdf | None:
+    """Only a missing file allows fallback. Unreadable metadata must not select another user."""
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise CheckError(EXIT_STEAM, error="cannot inspect Steam settings", path=path) from exc
+    return load_vdf(path, root)
 
 
 def most_recent_account(root: Path) -> str | None:
-    """Account id of the MostRecent login in config/loginusers.vdf, if any."""
-    text = read_optional(root / "config" / "loginusers.vdf")
-    for key, pairs in vdf_blocks(text or "", "users"):
-        if getci(pairs, "MostRecent") == "1" and re.fullmatch(r"[0-9]{1,20}", key):
-            return str(int(key) & ACCOUNT_MASK)
-    return None
+    """Accept a unique active public individual SteamID with the default instance."""
+    path = root / "config" / "loginusers.vdf"
+    users = optional_vdf(path, ("users",))
+    if users is None:
+        return None
+    active = []
+    if users[("users",)]:
+        raise CheckError(EXIT_STEAM, error="invalid login entry, select --account", path=path)
+    for key in users:
+        if key[:-1] != ("users",):
+            continue
+        flag = setting(users, key, "MostRecent")
+        if flag not in (None, "0", "1"):
+            raise CheckError(
+                EXIT_STEAM, error="invalid MostRecent flag, select --account", path=path
+            )
+        if flag == "1":
+            active.append(key[1])
+    if not active:
+        return None
+    if (
+        len(active) != 1
+        or not re.fullmatch(r"[1-9][0-9]{16}", active[0])
+        or not STEAM_USER_BASE < int(active[0]) <= STEAM_USER_BASE + ACCOUNT_MASK
+    ):
+        raise CheckError(EXIT_STEAM, error="invalid MostRecent login, select --account", path=path)
+    return str(int(active[0]) & ACCOUNT_MASK)
 
 
-def pick_localconfig(root: Path) -> tuple[Path | None, str, int]:
-    """Choose one account's localconfig.vdf: MostRecent login, else the only one, else newest."""
-    configs = sorted(root.glob("userdata/*/config/localconfig.vdf"))
-    if not configs:
-        return None, "none", 0
-    recent = most_recent_account(root)
-    chosen = next((c for c in configs if c.parents[1].name == recent), None)
-    if chosen is not None:
-        return chosen, "MostRecent", len(configs)
-    if len(configs) == 1:
-        return configs[0], "only", 1
-    return max(configs, key=mtime_or_zero), "newest", len(configs)
+def pick_localconfig(root: Path, account: str | None = None) -> tuple[Path, str, int]:
+    """Select the requested account, MostRecent, or the only plausible account."""
+    try:
+        configs = {
+            p.name: p / "config" / "localconfig.vdf"
+            for p in (root / "userdata").iterdir()
+            if re.fullmatch(r"[1-9][0-9]{0,9}", p.name)
+            and int(p.name) <= ACCOUNT_MASK
+            and is_dir(p)
+        }
+    except OSError as exc:
+        raise CheckError(EXIT_STEAM, error="cannot list Steam accounts", root=root) from exc
+    selected = account or most_recent_account(root)
+    if selected is None and len(configs) == 1:
+        return next(iter(configs.values())), "only", 1
+    if selected not in configs:
+        raise CheckError(
+            EXIT_STEAM,
+            error="no matching unique Steam account, select --account",
+            account=selected or "unknown",
+            available=",".join(sorted(configs)),
+        )
+    return configs[selected], "explicit" if account else "MostRecent", len(configs)
 
 
-def env_part(launch: str) -> str:
-    """Text Steam runs ahead of the game: what precedes %command% (without one, all is args)."""
-    head, sep, _ = launch.partition("%command%")
-    return head if sep else ""
+@dataclass
+class Launch:
+    """Literal launch assignments, their original spelling and the untouched game arguments."""
+
+    values: dict[str, str] = field(default_factory=dict)
+    keep: list[str] = field(default_factory=list)
+    tail: str = ""
+    problem: str = ""
 
 
-def env_matches(text: str, var: str) -> list[re.Match[str]]:
-    """Every VAR=value (bare, "double" or 'single' quoted) standing as its own word."""
-    pattern = rf"(?<![A-Za-z0-9_]){re.escape(var)}=(?:\"([^\"]*)\"|'([^']*)'|(\S*))"
-    return list(re.finditer(pattern, text))
+# Only literal NAME=value words before a standalone marker are modeled.
+# A wrapper, expansion or other shell grammar requires manual review.
+WORD_RE = re.compile(r"""([A-Za-z_][A-Za-z0-9_]*)=("[^"]*"|'[^']*'|[^ \t'"]*)(?=[ \t]|$)""")
+UNSAFE_RE = re.compile(r"[$\x60\\;&|<>()\r\n]")
+MARKER = "%command%"
 
 
-def env_value(text: str, var: str) -> str | None:
-    """Value VAR ends up with in text (the last assignment wins, as in a shell), or None."""
-    matches = env_matches(text, var)
-    return None if not matches else next(g for g in matches[-1].groups() if g is not None)
+def parse_launch(text: str) -> Launch:
+    """Parse a conservative literal subset without executing or reconstructing shell syntax."""
+    if shown(text.replace("\t", "")) != text.replace("\t", "") or UNSAFE_RE.search(text):
+        return Launch(problem="control, expansion or shell syntax needs manual review")
+    head, marker, tail = text.partition(MARKER)
+    if not marker:
+        head, tail = "", head
+    if (
+        MARKER in tail
+        or (head and head[-1] not in " \t")
+        or (marker and tail and tail[0] not in " \t")
+    ):
+        return Launch(problem="expected a single standalone %command%")
+    result = Launch(tail=tail)
+    try:
+        shlex.split(tail)
+    except ValueError:
+        return Launch(problem="unbalanced argument quotes")
+    pos = 0
+    while pos < len(head):
+        while pos < len(head) and head[pos] in " \t":
+            pos += 1
+        if pos == len(head):
+            break
+        match = WORD_RE.match(head, pos)
+        if not match:
+            return Launch(problem="wrapper or nonliteral assignment before %command%")
+        key, raw = match.groups()
+        result.values[key] = raw[1:-1] if raw.startswith(("'", '"')) else raw
+        if key not in (HINT_VAR, EXCEPT_VAR):
+            result.keep.append(match[0])
+        pos = match.end()
+    return result
 
 
 def nonzero(value: str | None) -> bool:
-    """Proton's truth test for option variables: set, non-empty and not "0"."""
-    return value is not None and value not in ("", "0")
+    """Proton's truth test for option variables."""
+    return value not in (None, "", "0")
 
 
-def proton_env(launch: str, var: str) -> str | None:
-    """Value Proton inherits for var: the last launch-option assignment, else this session's."""
-    value = env_value(env_part(launch), var)
-    return os.environ.get(var) if value is None else value
+def proton_env(launch: Launch, var: str) -> str | None:
+    """Prefer explicit launch settings over the checker session."""
+    return launch.values.get(var, os.environ.get(var))
 
 
-def env_label(launch: str, var: str) -> str:
-    """Name a setting for its fix: bare when the launch options set it, else marked session."""
-    return var if env_value(env_part(launch), var) is not None else f"session {var}"
+def env_label(launch: Launch, var: str) -> str:
+    """Identify settings inferred from the checker environment."""
+    return var if var in launch.values else f"session {var}"
 
 
-def written_pairs(text: str) -> set[Pair]:
-    """Every 0xVID/0xPID pair written in text, whatever its case or padding."""
-    return {(int(vid, 16), int(pid, 16)) for vid, pid in PAIR_RE.findall(text)}
+def parse_pairs(value: str) -> set[Pair] | None:
+    """Parse whole comma-delimited pairs. Never extract a valid prefix from a malformed ID."""
+    pairs = set()
+    for raw in value.split(","):
+        token = raw.strip(" \t")
+        match = PAIR_RE.fullmatch(token)
+        if not match:
+            return None
+        pairs.add((int(match[1], 16), int(match[2], 16)))
+    return pairs
 
 
-def winebus_hidden(launch: str, want: set[Pair]) -> tuple[set[Pair], str]:
-    """Return flagged pairs winebus drops: EXCEPT allow-list wins, else a needle hit."""
-    env = env_part(launch)
-    allow = env_value(env, EXCEPT_VAR)
-    if allow is not None:
-        return {p for p in want if fmt_pair(p) not in allow.lower()}, "EXCEPT list"
-    ignore = (env_value(env, HINT_VAR) or "").lower()
-    return {p for p in want if fmt_pair(p) in ignore}, "ignore list"
+def merge_problem(launch: Launch, pairs: set[Pair]) -> str:
+    """Explain when producing a pasteable recommendation would change unrelated settings."""
+    if launch.problem:
+        return launch.problem
+    if "\t" in launch.tail or any("\t" in w for w in launch.keep):
+        return "embedded tabs need manual review"
+    if STEAM_VIRTUAL_PAD in pairs or any(0 in pair for pair in pairs):
+        return "virtual pad or zero ID needs manual review"
+    if EXCEPT_VAR not in launch.values and EXCEPT_VAR in os.environ:
+        return "check inherited EXCEPT in the Steam session first"
+    return ""
 
 
-def lists_any(token: str, pairs: set[Pair]) -> bool:
-    """Report whether token names one of pairs, as SDL parses it or as winebus's needle finds it."""
-    return bool(written_pairs(token) & pairs) or any(fmt_pair(p) in token.lower() for p in pairs)
+def recommendation(launch: Launch, pairs: set[Pair]) -> tuple[str, str]:
+    """Generate one reviewable line, or explain why a safe merge cannot be made."""
+    if problem := merge_problem(launch, pairs):
+        return "", problem
+    # An explicit value (including an empty one) overrides the caller's environment.
+    prior = proton_env(launch, HINT_VAR)
+    inherited = parse_pairs(prior) if prior else set()
+    if inherited is None or any(0 in p for p in inherited):
+        return "", "merge @file, zero ID or noncanonical ignore list manually"
+    words = [f"{HINT_VAR}={fmt_pairs(pairs | inherited)}"]
+    if EXCEPT_VAR in launch.values:
+        allow = parse_pairs(launch.values[EXCEPT_VAR])
+        if not allow or any(0 in p for p in allow) or not allow - pairs:
+            return "", "review EXCEPT manually, invalid or empty remaining list"
+        words.append(f"{EXCEPT_VAR}={fmt_pairs(allow - pairs)}")
+    tail = launch.tail
+    if tail and tail[0] not in " \t":
+        tail = " " + tail
+    return " ".join([*words, *launch.keep, MARKER]) + tail, ""
 
 
-def allow_without(match: re.Match[str], pairs: set[Pair]) -> str:
-    """Drop the tokens naming a flagged pair from one EXCEPT assignment; its quoting stays."""
-    raw = match[1]
-    quote = raw[0] if len(raw) > 1 and raw[0] == raw[-1] and raw[0] in "\"'" else ""
-    value = raw[1:-1] if quote else raw
-    tokens = [t for t in re.split(r"[,\s]+", value) if t]
-    kept = [t for t in tokens if not lists_any(t, pairs)]
-    if value.startswith("@") or len(kept) == len(tokens):
-        return match[0]
-    return f"{EXCEPT_VAR}={quote}{','.join(kept)}{quote}"
-
-
-def recommend(launch: str, pairs: set[Pair]) -> str:
-    """Launch options to paste: merged hint first, flagged pairs pruned from EXCEPT, rest kept."""
-    # A launch-option list replaces the session one, so keep the session pairs in it
-    existing = written_pairs(os.environ.get(HINT_VAR, ""))
-    for match in HINT_ASSIGN_RE.finditer(launch):
-        existing |= written_pairs(match.group(0))
-    assignment = f"{HINT_VAR}={','.join(fmt_pair(p) for p in sorted(existing | pairs))}"
-    head, sep, tail = HINT_ASSIGN_RE.sub("", launch).partition("%command%")
-    if not sep:  # without %command% Steam appends the whole text as game arguments
-        head, tail = "", head
-    head = EXCEPT_ASSIGN_RE.sub(lambda m: allow_without(m, pairs), head)
-    return " ".join(p for p in (assignment, head.strip(), "%command%", tail.strip()) if p)
-
-
-def steam_blacklist(config_text: str | None) -> set[Pair] | None:
-    """Pairs hidden from Steam Input via controller_blacklist; None if config.vdf is unreadable."""
-    if config_text is None:
+def steam_blacklist(data: Vdf | None) -> set[Pair] | None:
+    """Read the observed controller_blacklist locations, ignoring comments and other roots."""
+    if not data:
         return None
-    match = BLACKLIST_RE.search(config_text)
-    if not match:
-        return set()
-    entries = (BLACKLIST_PAIR_RE.fullmatch(e) for e in match.group(1).split(","))
-    return {(int(m[1], 16), int(m[2], 16)) for m in entries if m}
+    values = {
+        v
+        for path in (INSTALL, INSTALL + STEAM_PATH)
+        if (v := setting(data, path, "controller_blacklist")) is not None
+    }
+    if len(values) > 1:
+        return None
+    raw = next(iter(values), "")
+    pairs = set()
+    for token in raw.split(",") if raw else ():
+        match = BLACKLIST_PAIR_RE.fullmatch(token)
+        if not match:
+            return None
+        pairs.add((int(match[1], 16), int(match[2], 16)))
+    return pairs
 
 
-def compat_tool(config_text: str | None, appid: str) -> tuple[str, str]:
-    """Compat tool Steam maps to the AppID: its own CompatToolMapping entry, else entry "0"."""
-    if config_text is None:
+def compat_tool(data: Vdf | None, appid: str) -> tuple[str, str]:
+    """Look up the app-specific tool before the global default."""
+    if not data:
         return "", "unreadable"
-    blocks = dict(vdf_blocks(config_text, "CompatToolMapping"))
+    path = (*INSTALL, *STEAM_PATH, "compattoolmapping")
     for key, how in ((appid, "per-game"), ("0", "global default")):
-        name = getci(blocks.get(key, {}), "name")
-        if name:
-            return name, how
+        block = (*path, key)
+        name = setting(data, block, "name")
+        if block in data:
+            return name or "", how
     return "", "none"
 
 
 def tool_family(name: str) -> str:
-    """Classify a compat-tool name or Proton build string: cachyos, valve or other."""
+    """Match known Steam tool IDs. Version strings from log headers are a separate input."""
     low = name.lower()
-    if "cachyos" in low:
+    if CACHY_TOOL_RE.fullmatch(low):
         return "cachyos"
-    if low.startswith("proton_") or VALVE_BUILD_RE.match(low):
+    if VALVE_TOOL_RE.fullmatch(low):
         return "valve"
     return "other"
 
@@ -654,35 +968,34 @@ def steam_seen(root: Path) -> set[Pair]:
 def process_running(proc: Path, comm: str) -> bool:
     """Report whether any process under `proc` has exactly this comm name, compared as bytes."""
     want = comm.encode()
-    for entry in proc.glob("[0-9]*/comm"):
-        with contextlib.suppress(OSError):
-            if entry.read_bytes().removesuffix(b"\n") == want:
-                return True
+    with contextlib.suppress(OSError):
+        for entry in proc.glob("[0-9]*/comm"):
+            with contextlib.suppress(OSError):
+                if (
+                    re.fullmatch(r"[0-9]+", entry.parent.name)
+                    and read_bytes(entry).removesuffix(b"\n") == want
+                ):
+                    return True
     return False
 
 
-def steam_info(root: Path, appid: str, proc: Path, *, debug: bool) -> SteamInfo:
-    """Collect launch options, Steam Input flag, blacklist, compat tool, sightings, Steam state."""
-    cfg, how, count = pick_localconfig(root)
-    info = SteamInfo(root, account_how=how, accounts=count)
-    if cfg is not None:
-        info.account = cfg.parents[1].name
-        try:
-            nodes = app_nodes(cfg.read_text(encoding="utf-8", errors="replace"), appid)
-        except OSError as exc:
-            raise CheckError(
-                EXIT_STEAM, error="cannot read localconfig", path=cfg, reason=exc.strerror
-            ) from exc
-        dbg(enabled=debug, localconfig=cfg, how=how, accounts=count, app_nodes=len(nodes))
-        for node in nodes:
-            info.nodes_seen += 1
-            if (launch := getci(node, "LaunchOptions")) is not None:
-                info.launch = launch
-            if (cfg_value := getci(node, "UseSteamControllerConfig")) is not None:
-                info.steam_input_cfg = cfg_value
-    config_text = read_optional(root / "config" / "config.vdf")
-    info.blacklist = steam_blacklist(config_text)
-    info.compat_tool, info.compat_how = compat_tool(config_text, appid)
+def steam_info(
+    root: Path, appid: str, proc: Path, *, debug: bool, account: str | None = None
+) -> SteamInfo:
+    """Use the distinct Steam launch and per-app controller settings branches."""
+    cfg, how, count = pick_localconfig(root, account)
+    local = load_vdf(cfg, LOCAL)
+    info = SteamInfo(root, account=cfg.parents[1].name, account_how=how, accounts=count)
+    game = (*LOCAL, *STEAM_PATH, "apps", appid)
+    controller = (*LOCAL, "apps", appid)
+    info.nodes_seen = sum(p in local for p in (game, controller))
+    info.launch = setting(local, game, "LaunchOptions") or ""
+    info.steam_input_cfg = setting(local, controller, "UseSteamControllerConfig")
+    dbg(enabled=debug, localconfig=cfg, how=how, accounts=count, app_nodes=info.nodes_seen)
+    path = root / "config" / "config.vdf"
+    data = optional_vdf(path, INSTALL)
+    info.blacklist = steam_blacklist(data)
+    info.compat_tool, info.compat_how = compat_tool(data, appid)
     info.seen = steam_seen(root)
     info.steam_running = process_running(proc, "steam")
     blacklist = fmt_pairs(info.blacklist) if info.blacklist is not None else "unreadable"
@@ -692,76 +1005,103 @@ def steam_info(root: Path, appid: str, proc: Path, *, debug: bool) -> SteamInfo:
     return info
 
 
-def hint_form_row(launch: str) -> Row:
-    """Flag hint text SDL and winebus read differently, or that never reaches the env."""
-    name = "hint token form"
-    if env_matches(launch, HINT_VAR) and not env_matches(env_part(launch), HINT_VAR):
-        return [name, "WARN", "hint not before %command%: Steam passes it as game args"]
-    value = env_value(env_part(launch), HINT_VAR)
-    if value is None:
-        return [name, "PASS", "no hint set yet"]
-    if value.startswith("@"):
-        return [name, "WARN", "@file form: SDL reads the file, winebus never does"]
-    tokens = TOKEN_RE.findall(value)
-    if not tokens:
-        return [name, "WARN", "no 0xVID/0xPID pairs in the value"]
-    odd = [t for t in tokens if not CANON_RE.fullmatch(t)]
-    if odd:
-        return [name, "WARN", "not 0x%04x/0x%04x: " + ",".join(odd)]
-    return [name, "PASS", "all tokens 0x%04x/0x%04x"]
-
-
-def hint_rows(launch: str, want: set[Pair]) -> list[Row]:
-    """Coverage exactly as winebus decides it, then token-form and placement checks."""
-    hidden, how = winebus_hidden(launch, want)
-    missing = want - hidden
-    rows = [
+def hint_rows(launch: Launch, want: set[Pair]) -> list[Row]:
+    """Check literal per-game coverage. An inherited EXCEPT can invalidate a local ignore list."""
+    if launch.problem:
+        return [["launch syntax", "WARN", launch.problem]]
+    rows = []
+    allow = EXCEPT_VAR in launch.values
+    var = EXCEPT_VAR if allow else HINT_VAR
+    raw = launch.values.get(var, "")
+    parsed = parse_pairs(raw)
+    if not allow and EXCEPT_VAR in os.environ:
+        rows.append(["EXCEPT allow-list", "WARN", "session EXCEPT may override launch hint"])
+    if HINT_VAR in os.environ and HINT_VAR not in launch.values:
+        inherited = parse_pairs(os.environ[HINT_VAR])
+        detail = fmt_pairs(inherited) if inherited else "unparsed or empty"
+        rows.append(["session hint", "INFO", f"excluded from coverage: {detail}"])
+    if var in launch.values and parsed is None:
+        rows.append(["hint token form", "FAIL", "empty, @file or malformed list, check manually"])
+        return rows
+    if allow:
+        rows.append(
+            ["EXCEPT allow-list", "INFO", "unlisted pairs filtered, ignore list overridden"]
+        )
+    missing = want & (parsed or set()) if allow else want - (parsed or set())
+    if STEAM_VIRTUAL_PAD in want:
+        missing.add(STEAM_VIRTUAL_PAD)
+    rows.append(
         [
             "hint covers devices",
             "FAIL" if missing else "PASS",
-            f"{how}: game still sees {fmt_pairs(missing)}"
-            if missing
-            else f"all flagged hidden ({how})",
-        ],
-        hint_form_row(launch),
-    ]
-    if env_value(env_part(launch), EXCEPT_VAR) is not None:
+            f"uncovered {fmt_pairs(missing)}" if missing else "all flagged pairs covered",
+        ]
+    )
+    if parsed:
         rows.append(
-            ["EXCEPT allow-list", "INFO", "set: overrides ignore list, hides unlisted pads"]
+            ["hint token form", "PASS", "canonical EXCEPT" if allow else "canonical ignore list"]
         )
-    session = written_pairs(os.environ.get(HINT_VAR, ""))
-    if session and env_value(env_part(launch), HINT_VAR) is None:
-        note = f"inherited {fmt_pairs(session)}; only launch options are checked"
-        rows.append(["session hint", "INFO", note])
+    if HINT_VAR + "=" in launch.tail or EXCEPT_VAR + "=" in launch.tail:
+        rows.append(
+            ["game arguments", "INFO", "assignments in arguments do not set the environment"]
+        )
     return rows
 
 
-def steam_input_row(info: SteamInfo, want: set[Pair]) -> Row:
-    """Whether Steam Input can still hand the game an emulated pad from a flagged device."""
+def cachyos_suppression_requested(launch: Launch) -> bool:
+    """Handle explicit suppression, forced SDL mode and the Wayland setdefault."""
+    modes = cachyos_modes(launch)
+    no_si = proton_env(launch, "PROTON_NO_STEAMINPUT")
+    if no_si is None and "wayland" in modes and proton_env(launch, "WAYLAND_DISPLAY") is not None:
+        no_si = "1"
+    return no_si == "1" or "sdlinput" in modes
+
+
+def steam_input_row(info: SteamInfo, want: set[Pair], launch: Launch) -> Row:
+    """Assess the stored override separately from historical sightings."""
     name = "Steam Input layer"
+    cachyos = tool_family(info.compat_tool) == "cachyos" and not launch.problem
+    if cachyos:
+        # The October 2026 build uses atoi for emulation but compares suppression to literal "1".
+        emulate = proton_env(launch, "PROTON_EMULATE_STEAMINPUT") or ""
+        if re.match(r"[ \t\r\n\v\f]*[+-]?0*[1-9]", emulate):
+            return [name, "WARN", "PROTON_EMULATE_STEAMINPUT may create a virtual pad"]
     if info.steam_input_cfg == "0":
-        return [name, "PASS", "per-app disabled"]
+        return [name, "PASS", "per-app disabled in localconfig"]
     if info.blacklist is not None and want <= info.blacklist:
-        return [name, "PASS", "blacklist covers"]
-    no_si = proton_env(info.launch, "PROTON_NO_STEAMINPUT")
-    if tool_family(info.compat_tool) == "cachyos" and no_si == "1":  # winebus tests for exactly "1"
-        return [name, "PASS", "proton-cachyos PROTON_NO_STEAMINPUT drops the pad"]
-    if want & info.seen:
-        return [name, "FAIL", f"Steam saw {fmt_pairs(want & info.seen)}"]
-    return [name, "WARN", "not disabled/blacklisted; unseen in controller.txt"]
+        return [name, "PASS", "stored blacklist covers all flagged pairs"]
+    if cachyos and cachyos_suppression_requested(launch):
+        return [name, "WARN", "pad suppression depends on Wine build, check --proton-log"]
+    if info.steam_input_cfg == "2":
+        return [name, "FAIL", "per-app Steam Input enabled"]
+    return [name, "WARN", "no verified override or full blacklist"]
 
 
-def mode_lists(launch: str) -> tuple[tuple[str, set[str]], ...]:
+def compat_options(raw: str) -> set[str]:
+    """Skip command-line arguments, including their escaped commas."""
+    config = set()
+    parts = iter(raw.split(","))
+    for token in parts:
+        if token.startswith("cmdlineappend:"):
+            segment = token
+            while (len(segment) - len(segment.rstrip("\\"))) % 2:
+                segment = next(parts, "")
+        elif token:
+            config.add(token)
+    return config
+
+
+def mode_lists(launch: Launch) -> tuple[tuple[str, set[str]], ...]:
     """Option lists proton-cachyos adds before its variables decide, names taken verbatim."""
     added = (proton_env(launch, "PROTON_ADD_CONFIG") or "").split(",")
-    config = (proton_env(launch, "STEAM_COMPAT_CONFIG") or "").split(",")
+    config = compat_options(proton_env(launch, "STEAM_COMPAT_CONFIG") or "")
     return (
         ("PROTON_ADD_CONFIG", {item.split("=", 1)[0] for item in added if item not in ("", "=")}),
-        ("STEAM_COMPAT_CONFIG", {token for token in config if token}),
+        ("STEAM_COMPAT_CONFIG", config),
     )
 
 
-def cachyos_modes(launch: str) -> set[str]:
+def cachyos_modes(launch: Launch) -> set[str]:
     """proton-cachyos compat modes: the option lists add, then each option variable decides."""
     modes = {name for _, names in mode_lists(launch) for name in names}
     for var, mode in CACHYOS_MODE_VARS:
@@ -774,7 +1114,7 @@ def cachyos_modes(launch: str) -> set[str]:
     return modes
 
 
-def mode_sources(launch: str, mode: str) -> list[str]:
+def mode_sources(launch: Launch, mode: str) -> list[str]:
     """Name the settings that switch a proton-cachyos mode on, in the order Proton reads them."""
     lists = [var for var, names in mode_lists(launch) if mode in names]
     options = [
@@ -783,95 +1123,123 @@ def mode_sources(launch: str, mode: str) -> list[str]:
     return [env_label(launch, var) for var in (*lists, *options)]
 
 
-def env_filter_row(info: SteamInfo) -> Row:
-    """proton-cachyos deletes the hint in sdlinput mode and, on Wayland, in wayland mode."""
+def env_filter_row(info: SteamInfo, launch: Launch) -> Row:
+    """Estimate removal of IGNORE only. The checked CachyOS launcher keeps EXCEPT."""
     name, tool = "Proton env filter", info.compat_tool
-    family = tool_family(tool) if tool else "unknown"
-    if family == "valve":
-        return [name, "PASS", f"{tool}: Valve Proton keeps the hint"]
-    if family != "cachyos":
-        return [name, "INFO", f"{tool or 'tool unknown'}: unverified; use --proton-log"]
-    modes = cachyos_modes(info.launch)
+    family = tool_family(tool)
+    if family == "valve" and not launch.problem:
+        return [name, "PASS", f"{tool}: no known launcher removal"]
+    if family != "cachyos" or launch.problem:
+        return [name, "WARN", "unverified tool or launch syntax, check the log"]
+    return cachyos_filter_row(launch)
+
+
+def cachyos_filter_row(launch: Launch) -> Row:
+    """Apply the selected CachyOS mode and environment precedence."""
+    name = "Proton env filter"
+    if EXCEPT_VAR in launch.values:
+        return [name, "PASS", "EXCEPT retained in checked CachyOS launcher"]
+    modes = cachyos_modes(launch)
     if "sdlinput" in modes:
-        sources = ",".join(mode_sources(info.launch, "sdlinput"))
-        return [name, "FAIL", f"sdlinput deletes hint: drop {sources}"]
-    no_si = proton_env(info.launch, "PROTON_NO_STEAMINPUT")
+        sources = ",".join(mode_sources(launch, "sdlinput"))
+        return [name, "FAIL", f"sdlinput removes IGNORE via {sources}"]
+    no_si = proton_env(launch, "PROTON_NO_STEAMINPUT")
     if "wayland" in modes and (no_si is None or nonzero(no_si)):
-        if proton_env(info.launch, "WAYLAND_DISPLAY") is None:  # Proton tests presence only
-            return [name, "WARN", "wayland deletes hint on Wayland; WAYLAND_DISPLAY unset here"]
-        verb = "add" if no_si is None else "set"
-        return [name, "FAIL", f"wayland deletes hint: {verb} PROTON_NO_STEAMINPUT=0"]
-    return [name, "PASS", f"{tool}: no hint-dropping mode set"]
+        if proton_env(launch, "WAYLAND_DISPLAY") is None:
+            return [name, "WARN", "Wayland may remove IGNORE, WAYLAND_DISPLAY unset here"]
+        return [name, "FAIL", "Wayland removes IGNORE, check PROTON_NO_STEAMINPUT=0"]
+    return [name, "PASS", "CachyOS launcher, no known removal predicted"]
 
 
 def probe_lines(
     stdout: str, *, hinted: bool, debug: bool
 ) -> tuple[str, list[tuple[Pair, str]]] | None:
-    """Parse the probe child's LIB and DEV lines; None when it reported NOLIB or INITFAIL."""
-    lib, seen = "", []
-    for line in stdout.split("\n"):
-        if not line:  # the final newline
-            continue
+    """Require a complete protocol with a matching count, even for zero devices."""
+    lib = ""
+    seen = []
+    for line in stdout.removesuffix("\n").split("\n"):
         dbg(enabled=debug, probe=line, hinted=hinted)
-        if line in ("NOLIB", "INITFAIL"):
-            log(note=f"SDL probe skipped: {line}")
-            return None
-        if line.startswith("LIB "):
-            lib = line.removeprefix("LIB ")
-        elif match := PROBE_DEV_RE.match(line):
+        if not lib and line.startswith("LIB "):
+            lib = line[4:]
+        elif lib and (match := PROBE_DEV_RE.fullmatch(line)):
             seen.append(((int(match[1], 16), int(match[2], 16)), match[3]))
-    return lib, seen
+        elif lib and line == f"END {len(seen)}":
+            if stdout.endswith(f"\n{line}\n") and stdout.count("\nEND ") == 1:
+                return lib, seen
+            break
+        else:
+            log(note="SDL probe unavailable or invalid", reply=line[:STDERR_TAIL])
+            return None
+    return None
 
 
 def sdl_probe(
-    hint: str | None, timeout: float, *, debug: bool
+    hint: str | None, timeout: float, *, debug: bool, allowlist: bool = False
 ) -> tuple[str, list[tuple[Pair, str]]] | None:
     """Enumerate joysticks through libSDL2 in a child process, with or without the hint."""
     env = {k: v for k, v in os.environ.items() if k not in (HINT_VAR, EXCEPT_VAR)}
     if hint is not None:
-        env[HINT_VAR] = hint
+        env[EXCEPT_VAR if allowlist else HINT_VAR] = hint
     if not sys.executable:
         log(note="SDL probe skipped: no interpreter path")
         return None
     try:
-        run = run_command([sys.executable, "-I", "-c", PROBE], timeout, env)
+        run = run_command([sys.executable, "-I", "-B", "-c", PROBE], timeout, env)
     except subprocess.TimeoutExpired:
         log(note="SDL probe timed out", timeout=timeout)
         return None
     except OSError as exc:
         log(note="SDL probe could not start", reason=exc.strerror)
         return None
-    parsed = probe_lines(run.stdout, hinted=hint is not None, debug=debug)
-    if parsed is None:
-        return None
     if run.returncode != 0:
         log(note="SDL probe failed", rc=run.returncode, stderr=run.stderr.strip()[-STDERR_TAIL:])
         return None
-    return parsed
+    return probe_lines(run.stdout, hinted=hint is not None, debug=debug)
 
 
-def probe_rows(want: set[Pair], hint_line: str, timeout: float, *, debug: bool) -> list[Row]:
-    """Prove (or not) that the hint hides every flagged device from the host libSDL2."""
+def probe_rows(
+    want: set[Pair], value: str, timeout: float, *, debug: bool, allowlist: bool = False
+) -> list[Row]:
+    """Compare the effective proposed hint against the host SDL2 baseline."""
     base = sdl_probe(None, timeout, debug=debug)
     if base is None:
         return [["libSDL2 probe", "SKIP", "no libSDL2, init failed or timed out"]]
-    value = env_value(env_part(hint_line), HINT_VAR) or ""
-    hinted = sdl_probe(value, timeout, debug=debug)
+    hinted = sdl_probe(value, timeout, debug=debug, allowlist=allowlist)
     if hinted is None:
         return [["libSDL2 probe", "SKIP", "hinted probe failed or timed out"]]
     lib, base_seen = base
     hinted_seen = hinted[1]
     log(
         libsdl=lib,
+        tested=EXCEPT_VAR if allowlist else HINT_VAR,
         baseline=fmt_pairs({p for p, _ in base_seen}),
         hinted=fmt_pairs({p for p, _ in hinted_seen}),
     )
-    if not want & {p for p, _ in base_seen}:
-        return [["libSDL2 probe", "WARN", "flagged not enumerated by host SDL (blacklist/perms)"]]
-    still = want & {p for p, _ in hinted_seen}
+    return compare_probes(
+        want, value, [p for p, _ in base_seen], [p for p, _ in hinted_seen], allowlist=allowlist
+    )
+
+
+def compare_probes(
+    want: set[Pair], value: str, baseline: list[Pair], hinted: list[Pair], *, allowlist: bool
+) -> list[Row]:
+    """Check target visibility and verify the unrelated device inventory stayed stable."""
+    still = want.intersection(hinted)
     if still:
-        return [["libSDL2 probe", "FAIL", f"hint leaves visible {fmt_pairs(still)}"]]
-    return [["libSDL2 probe", "PASS", "hint hides all flagged"]]
+        return [["libSDL2 probe", "FAIL", f"proposed list leaves visible {fmt_pairs(still)}"]]
+    if any(0 in pair for pair in hinted):
+        return [["libSDL2 probe", "WARN", "hinted enumeration contains unknown device IDs"]]
+    unseen = want.difference(baseline)
+    if unseen:
+        return [["libSDL2 probe", "WARN", f"absent in baseline: {fmt_pairs(unseen)}"]]
+    listed = parse_pairs(value) or set()
+    excluded = (set(baseline).union(hinted) - listed) if allowlist else want | listed
+    before = Counter(p for p in baseline if p not in excluded)
+    after = Counter(p for p in hinted if p not in excluded)
+    if before != after:
+        return [["libSDL2 probe", "WARN", "unrelated joystick inventory changed, retry probe"]]
+    policy = "EXCEPT" if allowlist else "IGNORE"
+    return [["libSDL2 probe", "PASS", f"all targets disappeared with proposed {policy} list"]]
 
 
 def logs_in(base: Path, appid: str) -> list[Path]:
@@ -889,62 +1257,152 @@ def proton_log_candidates(arg: str | None, appid: str) -> list[Path]:
         given = user_path(arg)
         return logs_in(given, appid) if is_dir(given) else [given]
     bases = [os.environ.get("PROTON_LOG_DIR"), "~", FLATPAK_HOME]
-    return [path for b in bases if b for path in logs_in(user_path(b), appid)]
+    paths = dict.fromkeys(path for b in bases if b for path in logs_in(user_path(b), appid))
+    return sorted(paths, key=mtime_or_zero, reverse=True)
 
 
 def first_log(candidates: list[Path], *, debug: bool) -> Path | None:
-    """First candidate that is a regular file; --debug logs every candidate tried."""
+    """Require a unique newest regular file, allowing aliases of the same inode."""
+    newest: dict[tuple[int, int], Path] = {}
+    latest = None
     for path in candidates:
-        found = is_file(path)
+        try:
+            info = path.stat()
+        except OSError:
+            dbg(enabled=debug, proton_log_candidate=path, file=False)
+            continue
+        found = stat.S_ISREG(info.st_mode)
         dbg(enabled=debug, proton_log_candidate=path, file=found)
-        if found:
-            return path
-    return None
+        if not found:
+            continue
+        if latest is None or info.st_mtime_ns > latest:
+            newest.clear()
+            latest = info.st_mtime_ns
+        if info.st_mtime_ns == latest:
+            newest.setdefault((info.st_dev, info.st_ino), path)
+    if len(newest) > 1:
+        raise CheckError(
+            EXIT_NOLOG,
+            error="multiple newest logs, select a file with --proton-log",
+            paths=", ".join(map(str, newest.values())),
+        )
+    return next(iter(newest.values()), None)
+
+
+def explicit_ignore(func: str, msg: str, desc: re.Match[str]) -> bool:
+    """Accept complete SDL or udev ignore records from the checked winebus versions."""
+    if msg[: desc.start()] != "ignoring ":
+        return False
+    suffix = msg[desc.end() :]
+    if func == "sdl_add_device":
+        return suffix in {"", ", in SDL blacklist", ", in Wine blacklist"}
+    return func == "udev_add_device" and suffix in {", in SDL ignore list", ", in SDL blacklist"}
+
+
+def record_creation(trace: ProtonTrace, msg: str) -> None:
+    """Record confirmed joystick, gamepad and multi-axis usages on the Generic Desktop page."""
+    kinds = {"0004": "joystick", "0005": "gamepad", "0008": "multi-axis"}
+    match = CREATED_RE.fullmatch(msg)
+    if not match:
+        trace.incomplete_events |= msg.startswith("creating ")
+        return
+    if match[3] == "0001" and (kind := kinds.get(match[4])):
+        pair = int(match[1], 16), int(match[2], 16)
+        trace.created.add(pair)
+        trace.exposed[pair] = kind
+        trace.virtual |= pair == STEAM_VIRTUAL_PAD
 
 
 def classify_trace(trace: ProtonTrace, func: str, msg: str) -> None:
-    """Fold one trace:hid line into the ignored/exposed/virtual tallies."""
+    """Separate successful controller creation, earlier attempts and explicit ignores."""
     trace.hid_lines += 1
-    if VIRTUAL_TEXT in msg:
+    if func == "bus_main_thread":
+        record_creation(trace, msg)
+        return
+    if func == "sdl_add_device" and msg == SDL_DEFER:
         trace.virtual = True
+        return
+    if func == "udev_add_device":
+        event = EVDEV_RE.fullmatch(msg)
+        if not event:
+            return
+        msg = event[1]
+        if msg.startswith(VIRTUAL_TEXT):
+            trace.virtual = True
+        if msg.startswith("ignoring steam input virtual controller"):
+            trace.virtual_ignored = True
+    record_descriptor(trace, func, msg)
+
+
+def record_descriptor(trace: ProtonTrace, func: str, msg: str) -> None:
+    """Record recognized descriptor events and flag truncated controller messages."""
     desc = DESC_RE.search(msg)
     if desc is None:
+        if func in {"sdl_add_device", "bus_create_hid_device", "udev_add_device"}:
+            trace.incomplete_events |= msg.startswith(
+                ("desc ", "joystick id ", "controller id ", "emulating steam input", "ignoring {")
+            )
         return
-    vidpid = (int(desc[1], 16), int(desc[2], 16))
-    if "ignoring" in msg:
-        trace.ignored.add(vidpid)
-    elif func == "bus_create_hid_device" or SDL_ADD_RE.match(msg):
-        kind = "gamepad" if desc[3] == "1" else "joystick"
-        trace.exposed[vidpid] = WINE_INPUT.get(vidpid, kind)
-        if vidpid == STEAM_VIRTUAL_PAD:
-            trace.virtual = True
+    pair = int(desc[1], 16), int(desc[2], 16)
+    if explicit_ignore(func, msg, desc):
+        trace.ignored.add(pair)
+    elif func == "sdl_add_device" and msg.startswith("emulating steam input with "):
+        trace.virtual = True
+        trace.candidates.add(pair)
+    elif (func == "bus_create_hid_device" and msg.startswith("desc ")) or (
+        func == "sdl_add_device" and SDL_ADD_RE.match(msg)
+    ):
+        trace.candidates.add(pair)
+        trace.virtual |= pair == STEAM_VIRTUAL_PAD
 
 
-def scan_log_line(trace: ProtonTrace, line: str) -> None:
-    """Fold one log line into the trace: header facts, then trace:hid lines."""
-    if not trace.proton and (ver := PROTON_VER_RE.match(line)):
-        trace.proton = ver[1].strip()
-    elif (opts := OPTIONS_RE.match(line)) is not None:
-        trace.options = opts[1]
-    elif (channels := WINEDEBUG_RE.match(line)) is not None:
-        trace.winedebug = channels[1]
-    elif (hit := TRACE_RE.search(line)) is not None:
+def scan_log_line(trace: ProtonTrace, line: str, *, header: bool) -> None:
+    """Only trust settings inside a Proton header."""
+    if header:
+        if line.startswith("SteamGameId:"):
+            match = GAME_ID_RE.fullmatch(line)
+            trace.game_id = str(int(match[1])) if match and not trace.game_id else "invalid"
+        elif opts := OPTIONS_RE.match(line):
+            trace.options = opts[1]
+        elif channels := WINEDEBUG_RE.match(line):
+            trace.winedebug = channels[1]
+    elif hit := TRACE_RE.match(line):
         classify_trace(trace, hit[1], hit[2])
 
 
 def scan_sessions(path: Path, mtime: str, lines: Iterable[str]) -> ProtonTrace:
-    """Fold every line into a trace; a MARK followed by "Proton:" starts a fresh session."""
+    """Recognize framed Proton headers and keep CachyOS environment text out of HID evidence."""
     trace = ProtonTrace(path, mtime=mtime)
-    after_mark = False
+    phase = "start"
+    framed = False
     for raw in lines:
-        line = raw.rstrip("\r\n")
+        line = raw.removesuffix("\n").removesuffix("\r")
         if line == SESSION_MARK:
-            after_mark = True
+            if phase in {"header", "environment"}:
+                trace.header_complete = framed
+                phase = "closed"
+            else:
+                trace.header_complete = False
+                phase = "divider"
             continue
-        if after_mark and (ver := PROTON_VER_RE.match(line)):
+        if phase in {"start", "divider"} and (ver := PROTON_VER_RE.match(line)):
             trace = ProtonTrace(path, ver[1].strip(), mtime, trace.sessions + 1)
-        after_mark = False
-        scan_log_line(trace, line)
+            framed = phase != "start"
+            phase = "header"
+            continue
+        if phase == "closed" and line == "Inherited environment":
+            trace.header_complete = False
+            phase = "environment"
+            continue
+        if phase == "environment":
+            continue
+        if phase != "header" or TRACE_RE.match(line):
+            phase = "body"
+        scan_log_line(trace, line, header=phase == "header")
+        if line and not raw.endswith("\n") and SESSION_MARK.startswith(line):
+            trace.header_complete = False
+    if trace.game_id == "invalid":
+        raise CheckError(EXIT_NOLOG, error="invalid or duplicate SteamGameId", path=path)
     return trace
 
 
@@ -957,11 +1415,19 @@ def iso_utc(stamp: float) -> str:
 
 
 def read_proton_trace(path: Path) -> ProtonTrace:
-    """Stream a Proton log; keep the last session (a separator followed by a Proton: line)."""
+    """Stream a Proton log and retain the last session."""
     try:
-        mtime = iso_utc(path.stat().st_mtime)
-        with path.open(encoding="utf-8", errors="replace") as handle:
-            return scan_sessions(path, mtime, handle)
+        with path.open(encoding="utf-8", errors="replace", newline="\n") as handle:
+            before = os.fstat(handle.fileno())
+            trace = scan_sessions(path, iso_utc(before.st_mtime), handle)
+            after = path.stat()
+            if (
+                not os.path.samestat(before, after)
+                or before.st_mtime_ns != after.st_mtime_ns
+                or before.st_size != after.st_size
+            ):
+                raise CheckError(EXIT_NOLOG, error="log changed while being read, retry", path=path)
+            return trace
     except OSError as exc:
         raise CheckError(
             EXIT_NOLOG, error="cannot read Proton log", path=path, reason=exc.strerror
@@ -969,51 +1435,67 @@ def read_proton_trace(path: Path) -> ProtonTrace:
 
 
 def runtime_filter_row(trace: ProtonTrace) -> Row:
-    """Judge what the logged Proton build and Options imply for the hint."""
+    """Mode flags are secondary evidence. They cannot establish the final environment."""
     name = "Proton env filter"
-    family = tool_family(trace.proton) if trace.proton else "unknown"
-    if family == "valve":
-        return [name, "PASS", f"{trace.proton}: Valve Proton keeps the hint"]
-    if family != "cachyos":
-        return [name, "INFO", f"{trace.proton or 'no header'}: no hint filter known"]
-    opts = set(OPTION_NAME_RE.findall(trace.options.lower()))
+    if "cachyos" not in trace.proton.lower():
+        return [name, "INFO", "final SDL variables unavailable in standard header"]
+    opts = set(OPTION_NAME_RE.findall(trace.options))
     if "sdlinput" in opts:
-        return [name, "FAIL", "proton-cachyos sdlinput deleted the hint"]
+        return [name, "INFO", "CachyOS sdlinput normally removes IGNORE"]
     if "wayland" in opts:
-        return [name, "WARN", "wayland: hint deleted on Wayland unless PROTON_NO_STEAMINPUT=0"]
-    return [name, "PASS", "proton-cachyos: no hint-dropping mode"]
+        return [name, "INFO", "Wayland may remove IGNORE depending on environment"]
+    return [name, "INFO", "no removal mode identified in header"]
+
+
+def trace_header_rows(trace: ProtonTrace) -> list[Row]:
+    """Report whether the session identifies the game and contains relevant traces."""
+    rows = []
+    if not trace.proton or not trace.header_complete:
+        rows.append(["Proton header", "WARN", "missing or incomplete session header"])
+    if trace.incomplete_events:
+        rows.append(["winebus event", "WARN", "incomplete controller record, collect a fresh log"])
+    if not trace.game_id:
+        rows.append(["SteamGameId", "WARN", "missing from log header, cannot verify AppID"])
+    if trace.hid_lines:
+        rows.append(["Proton hid trace", "PASS", f"{trace.hid_lines} lines"])
+    else:
+        why = "no trace:hid lines, relaunch with PROTON_LOG=+hid"
+        if HID_CHANNEL_RE.search(trace.winedebug):
+            why = "+hid enabled but no trace lines, check the launch"
+        rows.append(["Proton hid trace", "WARN", why])
+    return rows
 
 
 def proton_rows(trace: ProtonTrace, want: set[Pair]) -> list[Row]:
-    """Runtime verdict from winebus: flagged devices ignored, no Steam virtual pad."""
-    if trace.hid_lines == 0:
-        why = "0 trace:hid lines; relaunch with PROTON_LOG=+hid"
-        if trace.winedebug and HID_CHANNEL_RE.search(trace.winedebug):
-            why = "+hid was on, 0 trace:hid lines: reach the menu before quitting"
-        elif trace.winedebug:
-            why = "WINEDEBUG lacks +hid; relaunch with PROTON_LOG=+hid"
-        return [["Proton hid trace", "FAIL", why], runtime_filter_row(trace)]
-    rows = [["Proton hid trace", "PASS", f"{trace.hid_lines} lines, Proton {trace.proton or '?'}"]]
-    if want:
-        exposed = sorted(want & set(trace.exposed))
-        if exposed:
-            kinds = ",".join(f"{fmt_pair(p)}={trace.exposed[p]}" for p in exposed)
-            rows.append(["winebus flagged devices", "FAIL", f"exposed to game: {kinds}"])
-        elif want & trace.ignored:
-            rows.append(
-                ["winebus flagged devices", "PASS", f"ignored {fmt_pairs(want & trace.ignored)}"]
-            )
-        else:
-            rows.append(["winebus flagged devices", "WARN", "flagged not seen by winebus"])
-    rows.append(
-        [
-            "Steam virtual pad",
-            "FAIL" if trace.virtual else "PASS",
-            "Steam Input pad exposed to game" if trace.virtual else "none exposed",
-        ]
-    )
+    """Require matched game identity and positive evidence for each target."""
+    rows = trace_header_rows(trace)
+    name = "winebus flagged devices"
+    ordinary = {p for p in want if 0 not in p and p != STEAM_VIRTUAL_PAD}
+    if not want:
+        rows.append([name, "WARN", "no target pairs in device list or recognized events"])
+    if ordinary != want:
+        rows.append([name, "WARN", "virtual pad or zero ID cannot establish ordinary coverage"])
+    if created := want & trace.created:
+        rows.append([name, "FAIL", f"controller creation logged for {fmt_pairs(created)}"])
+    if pending := (want & trace.candidates) - trace.created:
+        rows.append([name, "WARN", f"creation unconfirmed for {fmt_pairs(pending)}"])
+    if missing := want - trace.ignored - trace.created - trace.candidates:
+        rows.append([name, "WARN", f"no decision logged for {fmt_pairs(missing)}"])
+    if ignored := want & trace.ignored:
+        complete = (
+            trace.identified
+            and not trace.incomplete_events
+            and ignored == want == ordinary
+            and not want.intersection(trace.created | trace.candidates)
+        )
+        rows.append([name, "PASS" if complete else "INFO", f"ignored {fmt_pairs(ignored)}"])
+    if trace.virtual:
+        rows.append(["Steam virtual pad", "FAIL", "detection, emulation or creation logged"])
+    else:
+        detail = "explicitly ignored" if trace.virtual_ignored else "no detection in this trace"
+        rows.append(["Steam virtual pad", "INFO", detail])
     rows.append(runtime_filter_row(trace))
-    rows.append(["winebus exposed (all)", "INFO", fmt_pairs(set(trace.exposed))])
+    rows.append(["controllers created", "INFO", fmt_pairs(trace.created)])
     return rows
 
 
@@ -1034,18 +1516,31 @@ def cell_width(text: str) -> int:
     )
 
 
-def fit(text: str, width: int) -> str:
-    """Cut text to at most width columns; a cut ends in an ellipsis."""
+def fit(text: str, width: int, marker: str = "…") -> str:
+    """Cut text to at most width columns, ending a cut with a single-column marker."""
     if cell_width(text) <= width:
         return text
     used = accumulate(cell_width(ch) for ch in text)
     keep = sum(1 for _ in takewhile(lambda total: total < width, used))
-    return text[:keep] + "…"
+    return text[:keep] + marker
 
 
 def box(headers: list[str], rows: list[Row]) -> str:
     """Render a box-drawn table; cells are escaped and cut to CELL_MAX terminal columns."""
-    cells = [[fit(shown(c), CELL_MAX) for c in r] for r in [headers, *rows]]
+    unicode_frame = stdout_takes(BOX_GLYPHS)
+
+    def frame(glyphs: str) -> str:
+        return glyphs if unicode_frame else glyphs.translate(BOX_ASCII)
+
+    def cell(value: str) -> str:
+        text = shown(value)
+        if not stdout_takes(text):
+            # Backslash escapes occupy more columns than the original characters.
+            encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+            text = text.encode(encoding, errors="backslashreplace").decode(encoding)
+        return fit(text, CELL_MAX, frame("…"))
+
+    cells = [[cell(c) for c in r] for r in [headers, *rows]]
     if not rows:
         cells.append(["-"] + [""] * (len(headers) - 1))
     widths = [max(map(cell_width, col)) for col in zip(*cells, strict=True)]
@@ -1053,20 +1548,20 @@ def box(headers: list[str], rows: list[Row]) -> str:
     mid = "╟" + "┼".join("─" * (w + 2) for w in widths) + "╢"
     bottom = "╚" + "╧".join("═" * (w + 2) for w in widths) + "╝"
     body = [
-        "║ "
-        + " │ ".join(c + " " * (w - cell_width(c)) for c, w in zip(r, widths, strict=True))
-        + " ║"
+        frame("║ ")
+        + frame(" │ ").join(c + " " * (w - cell_width(c)) for c, w in zip(r, widths, strict=True))
+        + frame(" ║")
         for r in cells
     ]
-    return "\n".join([top, body[0], mid, *body[1:], bottom])
+    return "\n".join([frame(top), body[0], frame(mid), *body[1:], frame(bottom)])
 
 
 def paint(word: str) -> str:
-    """Color PASS/FAIL/WARN on a terminal; a non-empty NO_COLOR or TERM=dumb disables it."""
+    """Color the verdict on a terminal unless NO_COLOR is nonempty or TERM is dumb."""
     plain = os.environ.get("NO_COLOR") or os.environ.get("TERM") == "dumb"
     if plain or sys.stdout is None or not sys.stdout.isatty():
         return word
-    code = {"PASS": "32", "FAIL": "31", "WARN": "33"}.get(word)
+    code = {"PASS": "32", "FAIL": "31", "INCONCLUSIVE": "33"}.get(word)
     return f"\033[{code}m{word}\033[0m" if code else word
 
 
@@ -1080,18 +1575,20 @@ def nonempty(text: str) -> str:
 
 def path_arg(text: str) -> Path:
     """Argparse type for path options; Path("") would silently mean the current directory."""
-    return Path(nonempty(text))
+    return user_path(nonempty(text))
 
 
 def build_parser() -> argparse.ArgumentParser:
     """Declare the command line."""
     parser = UsageParser(
         prog="joystick-ignore-check",
+        allow_abbrev=False,
         description=(__doc__ or "").split("\n", 2)[-1].strip(),  # python -OO drops docstrings
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     add = parser.add_argument
     mode = parser.add_mutually_exclusive_group().add_argument
+    add("--account", metavar="ID", help="local numeric Steam userdata account ID")
     add("--version", action="version", version=f"%(prog)s {VERSION}")
     add(
         "--appid",
@@ -1112,7 +1609,13 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"hex vendor ids ({DEFAULT_VENDORS})",
     )
     mode("--hint", action="store_true", help="print only the launch-option line")
-    mode("--proton-log", nargs="?", const="", metavar="PATH", help="runtime proof from winebus")
+    mode(
+        "--proton-log",
+        nargs="?",
+        const="",
+        metavar="PATH",
+        help="inspect winebus events for this game",
+    )
     add("--dry-run", action="store_true", help="print steps and resolved paths; run nothing")
     add("--json", action="store_true", help="machine output: one JSON object")
     add("--debug", action="store_true", help="key=value line per lookup on stderr")
@@ -1140,9 +1643,9 @@ def add_input_options(parser: argparse.ArgumentParser) -> None:
     add(
         "--sysfs",
         type=path_arg,
-        default=Path("/sys"),
+        default=None,
         metavar="DIR",
-        help="sysfs root (default /sys)",
+        help="sysfs root (live default /sys, saved dump default off)",
     )
     add(
         "--proc",
@@ -1157,12 +1660,19 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     """Parse and validate the command line."""
     parser = build_parser()
     args = parser.parse_args(argv)
-    try:
-        args.vendor_set = {int(v, 16) for v in args.vendors.split(",") if v.strip()}
-    except ValueError:
-        parser.error(f"--vendors must be comma-separated hex ids, got {args.vendors!r}")
-    if any(not 0 <= v <= MAX_ID for v in args.vendor_set):
-        parser.error(f"--vendors ids must be 16-bit hex (0-ffff), got {args.vendors!r}")
+    if args.sysfs is None and args.udev_db is None:
+        args.sysfs = Path("/sys")
+    vendors = [v.strip() for v in args.vendors.split(",")] if args.vendors else []
+    if any(not re.fullmatch(r"(?:0[xX])?[0-9a-fA-F]{1,4}", v) for v in vendors):
+        parser.error(f"--vendors requires comma-separated 16-bit hex IDs, got {args.vendors!r}")
+    args.vendor_set = {int(v, 16) for v in vendors}
+    if args.account is not None:
+        if not re.fullmatch(r"[1-9][0-9]{0,9}", args.account) or int(args.account) > ACCOUNT_MASK:
+            parser.error(
+                "--account must identify a numeric Steam userdata directory (1-4294967295)"
+            )
+        if args.hint or args.proton_log is not None:
+            parser.error("--account applies only to the Steam configuration check")
     if not re.fullmatch(r"[0-9]{1,10}", args.appid) or not 0 < int(args.appid) <= MAX_APPID:
         parser.error(f"--appid must be a Steam AppID (1-{MAX_APPID}), got {args.appid!r}")
     args.appid = str(int(args.appid))
@@ -1175,14 +1685,18 @@ def dry_run_plan(args: argparse.Namespace) -> list[str]:
     """List the steps a real run takes, with resolved paths; execute nothing."""
     udevadm = shutil.which("udevadm")
     run = f"run {udevadm or 'MISSING:udevadm (exit 3)'} info --export-db"
-    source = f"read saved dump {args.udev_db}" if args.udev_db else run
+    source = (
+        f"read saved dump {args.udev_db}"
+        if args.udev_db
+        else f"{run} (SYSTEMD_COLORS=0, stdin closed, timeout {args.timeout:g}s)"
+    )
     steps = [
-        f"{source}  (SYSTEMD_COLORS=0, stdin closed, timeout {args.timeout:g}s)",
-        f"keep ID_INPUT_JOYSTICK=1 /dev/input/event* records; read ids under {args.sysfs}",
+        source,
+        f"keep ID_INPUT_JOYSTICK=1 /dev/input/event* records; sysfs {args.sysfs or 'off'}",
         f"flag vendor in {{{args.vendors}}} or name ~ {NAME_RE.pattern}",
     ]
     if args.hint:
-        return [*steps, "print the launch-option line; exit 0 (1 when nothing flagged)"]
+        return [*steps, "print a template if available, exit 1 if absent or withheld"]
     if args.proton_log is not None:
         logs = ", ".join(
             f"{c} (file={'yes' if is_file(c) else 'no'})"
@@ -1190,25 +1704,27 @@ def dry_run_plan(args: argparse.Namespace) -> list[str]:
         )
         return [
             *steps,
-            f"read the first file of: {logs}; last session only",
-            "header: Proton build, Options, Effective WINEDEBUG; then trace:hid lines",
-            "rows: hid trace, flagged ignored vs exposed, Steam virtual pad 28de:11ff",
+            f"use the unique newest file in {logs} (tie exits 5), last session only",
+            "check SteamGameId, Proton build, Options and Effective WINEDEBUG",
+            "compare ignores, attempts, controller creation and virtual pad events",
         ]
-    root = find_steam_root(args.steam_root, debug=False)
-    if root is None:
-        return [*steps, "steam root: NOT FOUND (exit 4 when a device is flagged)"]
-    cfg, how, count = pick_localconfig(root)
-    libs = ",".join(p for p in SDL_LIB_PATHS if is_file(Path(p))) or "none found"
+    try:
+        root = find_steam_root(args.steam_root, debug=False)
+        if root is None:
+            return [*steps, "steam root: NOT FOUND (exit 4 when a device is flagged)"]
+        cfg, how, count = pick_localconfig(root, args.account)
+    except CheckError as exc:
+        return [*steps, f"Steam settings would exit {exc.code} if flagged: {exc.kv['error']}"]
     return [
         *steps,
         f"steam root: {root}",
-        f"read {cfg or 'no localconfig.vdf'} ({how}, {count} account(s)) apps/{args.appid}",
+        f"read {cfg} ({how}, {count} account(s)) apps/{args.appid}",
         f"read {root}/config/config.vdf (controller_blacklist, CompatToolMapping)",
         f"read {root}/logs/controller.txt (Local Device Found / type: blocks)",
         f"scan {args.proc}/*/comm for a running steam client",
         "probe: skipped (--no-probe)"
         if args.no_probe
-        else f"spawn {sys.executable} -I -c <probe> twice (no hint, hint); libSDL2: {libs}",
+        else f"spawn {sys.executable} -I -B -c <probe> up to twice with libSDL2-2.0.so.0",
     ]
 
 
@@ -1246,21 +1762,28 @@ def report_text(rep: Report) -> str:
                     f"{d.vid:04x}:{d.pid:04x}",
                     d.bus,
                     d.name,
-                    "ignore" if d.flagged else "keep",
+                    "match" if d.flagged else "other",
                 ]
                 for d in devs
             ],
         ),
     ]
     if not rep.rows:
-        out.append(f"RESULT={rep.result} reason=no keyboard/mouse-class joystick devices")
+        out.append(f"RESULT={rep.result} reason=no joystick matched the selected heuristics")
         return "\n".join(out)
     out += [shown(line) for line in steam_lines(rep)]
     if rep.trace is not None:
         t = rep.trace
         facts = f"proton_log={t.path} mtime={t.mtime} sessions={t.sessions}"
-        out.append(shown(f"{facts} proton={t.proton or '?'}"))
-    out += [box(["CHECK", "RESULT", "EVIDENCE"], rep.rows), shown(f"HINT={rep.hint}")]
+        out.append(shown(f"{facts} proton={t.proton or '?'} SteamGameId={t.game_id or '?'}"))
+    out.append(box(["CHECK", "RESULT", "EVIDENCE"], rep.rows))
+    if rep.hint:
+        if rep.trace is not None:
+            out.append("Standalone hint only. Merge with existing launch options manually.")
+        if stdout_takes(rep.hint):
+            out.append(shown(f"HINT={rep.hint}"))
+        else:
+            out.append("HINT withheld for this output encoding. Use --json.")
     out.append(f"RESULT={paint(rep.result)}")
     return "\n".join(out)
 
@@ -1295,6 +1818,12 @@ def proton_json(trace: ProtonTrace | None) -> dict[str, object] | None:
         "log": str(trace.path),
         "mtime": trace.mtime,
         "sessions": trace.sessions,
+        "steam_game_id": trace.game_id or None,
+        "header_complete": trace.header_complete,
+        "incomplete_events": trace.incomplete_events,
+        "candidates": sorted(map(fmt_pair, trace.candidates)),
+        "created": sorted(map(fmt_pair, trace.created)),
+        "steam_virtual_pad_ignored": trace.virtual_ignored,
         "proton": trace.proton,
         "options": trace.options,
         "effective_winedebug": trace.winedebug,
@@ -1303,6 +1832,21 @@ def proton_json(trace: ProtonTrace | None) -> dict[str, object] | None:
         "exposed": {fmt_pair(p): kind for p, kind in sorted(trace.exposed.items())},
         "steam_virtual_pad": trace.virtual,
     }
+
+
+def json_output(payload: dict[str, object]) -> str:
+    """Keep undecodable Linux path bytes readable without emitting lone JSON surrogates."""
+
+    def clean(value: object) -> object:
+        if isinstance(value, str):
+            return value.encode("utf-8", errors="backslashreplace").decode("utf-8")
+        if isinstance(value, dict):
+            return {key: clean(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [clean(item) for item in value]
+        return value
+
+    return json.dumps(clean(payload), indent=2)
 
 
 def report_json(rep: Report) -> str:
@@ -1315,6 +1859,7 @@ def report_json(rep: Report) -> str:
             "bus": d.bus,
             "name": d.name,
             "flagged": d.flagged,
+            "id_source": d.source,
         }
         for d in rep.devs
     ]
@@ -1330,12 +1875,15 @@ def report_json(rep: Report) -> str:
         "hint": rep.hint,
         "result": rep.result,
     }
-    return json.dumps(report, indent=2)
+    return json_output(report)
 
 
 def verdict(rows: list[Row]) -> str:
-    """FAIL when any row failed, else PASS."""
-    return "FAIL" if any(r[1] == "FAIL" for r in rows) else "PASS"
+    """Return success only for complete evidence in this mode."""
+    statuses = {r[1] for r in rows}
+    if "FAIL" in statuses:
+        return "FAIL"
+    return "INCONCLUSIVE" if "WARN" in statuses or "PASS" not in statuses else "PASS"
 
 
 def run_config(args: argparse.Namespace, devs: list[Dev], want: set[Pair]) -> Report:
@@ -1352,21 +1900,35 @@ def run_config(args: argparse.Namespace, devs: list[Dev], want: set[Pair]) -> Re
                 str(user_path(c)) for c in ([args.steam_root] if args.steam_root else STEAM_ROOTS)
             ),
         )
-    info = steam_info(root, args.appid, args.proc, debug=args.debug)
+    info = steam_info(root, args.appid, args.proc, debug=args.debug, account=args.account)
     if info.steam_running:
         log(note="Steam is running; localconfig.vdf can lag UI edits until Steam exits")
     rep.info = info
-    dbg(enabled=args.debug, cachyos_modes=",".join(sorted(cachyos_modes(info.launch))) or "none")
-    rep.hint = recommend(info.launch, want)
-    rep.rows = [*hint_rows(info.launch, want), steam_input_row(info, want), env_filter_row(info)]
-    if not args.no_probe:
-        rep.rows += probe_rows(want, rep.hint, args.timeout, debug=args.debug)
+    launch = parse_launch(info.launch)
+    dbg(enabled=args.debug, cachyos_modes=",".join(sorted(cachyos_modes(launch))) or "none")
+    rep.hint, problem = recommendation(launch, want)
+    removal = env_filter_row(info, launch)
+    rep.rows = [
+        *hint_rows(launch, want),
+        steam_input_row(info, want, launch),
+        removal,
+    ]
+    if problem:
+        rep.rows.append(["manual review", "WARN", problem])
+    elif removal[1] == "FAIL":
+        rep.hint = ""
+        rep.rows.append(["manual review", "WARN", "resolve launcher removal before using IGNORE"])
+    elif not args.no_probe:
+        proposed = parse_launch(rep.hint).values
+        allowlist = EXCEPT_VAR in proposed
+        value = proposed[EXCEPT_VAR if allowlist else HINT_VAR]
+        rep.rows += probe_rows(want, value, args.timeout, debug=args.debug, allowlist=allowlist)
     rep.result = verdict(rep.rows)
     return rep
 
 
 def run_runtime(args: argparse.Namespace, devs: list[Dev], want: set[Pair]) -> Report:
-    """--proton-log mode: prove from winebus what the game was actually handed."""
+    """Match the requested AppID before attributing evidence or suggesting a hint."""
     rep = Report(args.appid, "runtime", devs)
     tried = proton_log_candidates(args.proton_log, args.appid)
     path = first_log(tried, debug=args.debug)
@@ -1378,11 +1940,22 @@ def run_runtime(args: argparse.Namespace, devs: list[Dev], want: set[Pair]) -> R
             fix="launch the game with PROTON_LOG=+hid, quit, rerun",
         )
     rep.trace = read_proton_trace(path)
-    logged = set(rep.trace.exposed) | rep.trace.ignored
-    want = want | {p for p in logged if p[0] in args.vendor_set}
-    rep.hint = recommend("", want) if want else ""
+    if rep.trace.game_id and rep.trace.game_id != args.appid:
+        raise CheckError(
+            EXIT_NOLOG,
+            error="Proton log is for another AppID",
+            expected=args.appid,
+            actual=rep.trace.game_id,
+            path=path,
+        )
+    logged = rep.trace.created | rep.trace.candidates | rep.trace.ignored
+    want = want | {p for p in logged if p[0] in args.vendor_set and p not in WINE_INPUT}
     rep.rows = proton_rows(rep.trace, want)
-    rep.result = verdict(rep.rows)
+    if want and rep.trace.identified and not rep.trace.incomplete_events:
+        rep.hint, problem = recommendation(Launch(), want)
+        if problem:
+            rep.rows.append(["manual review", "INFO", problem])
+    rep.result = verdict(rep.rows) if rep.trace.identified else "INCONCLUSIVE"
     return rep
 
 
@@ -1413,6 +1986,16 @@ def flush_stdout() -> None:
         drop_stdout(exc)
 
 
+def flush_stderr() -> None:
+    """Drain pending argparse diagnostics before shutdown can replace exit 2 with 120."""
+    if sys.stderr is None:
+        return
+    try:
+        sys.stderr.flush()
+    except OSError:
+        silence(sys.stderr)
+
+
 def stdout_takes(sample: str) -> bool:
     """Report whether stdout's encoding can write sample (box drawing needs a Unicode locale)."""
     encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
@@ -1424,28 +2007,35 @@ def stdout_takes(sample: str) -> bool:
 
 
 def run_mode(args: argparse.Namespace) -> int:
-    """Read udev, then answer --hint, prove from the Proton log or check Steam's config."""
-    if not is_dir(args.sysfs):
+    """Read udev, then answer --hint or inspect the requested source."""
+    if args.sysfs is not None and not is_dir(args.sysfs):
         log(warn="sysfs root not a directory; ids fall back to udev properties", sysfs=args.sysfs)
     text = udev_db(args.udev_db, args.timeout)
     devs = joystick_devices(text, args.sysfs, args.vendor_set, debug=args.debug)
     want = {d.pair for d in devs if d.flagged}
+    if shared := {d.pair for d in devs if not d.flagged} & want:
+        log(warn="filter also matches other nodes with these IDs", pairs=fmt_pairs(shared))
     if args.hint:
-        line = recommend("", want) if want else ""
+        line, problem = recommendation(Launch(), want) if want else ("", "")
+        if problem:
+            log(warn=problem)
         if args.json:
             flagged = sorted(map(fmt_pair, want))
-            emit(json.dumps({"version": VERSION, "hint": line, "flagged": flagged}, indent=2))
+            emit(
+                json_output(
+                    {"version": VERSION, "hint": line, "flagged": flagged, "reason": problem},
+                )
+            )
         elif line:
             emit(line)
-        return EXIT_OK if want else EXIT_FAIL
+        return EXIT_OK if line else EXIT_FAIL
     run = run_runtime if args.proton_log is not None else run_config
     rep = run(args, devs, want)
     if args.json:
         emit(report_json(rep))
     else:
-        report = report_text(rep)
-        emit(report if stdout_takes("║") else report.translate(BOX_ASCII))
-    return EXIT_FAIL if rep.result == "FAIL" else EXIT_OK
+        emit(report_text(rep))
+    return EXIT_OK if rep.result in ("PASS", "NONE") else EXIT_FAIL
 
 
 def main(argv: list[str]) -> int:
@@ -1455,7 +2045,7 @@ def main(argv: list[str]) -> int:
     args = parse_args(argv)
     if args.dry_run:
         plan = dry_run_plan(args)
-        text = json.dumps({"version": VERSION, "plan": plan, "writes": []}, indent=2)
+        text = json_output({"version": VERSION, "plan": plan, "writes": []})
         steps = "\n".join(f"{i}. {shown(s)}" for i, s in enumerate([*plan, "writes: none"], 1))
         emit(text if args.json else steps)
         return EXIT_OK
@@ -1464,7 +2054,7 @@ def main(argv: list[str]) -> int:
     except CheckError as err:
         if args.json:  # a machine reader still gets one object on stdout
             detail = {key: str(val) for key, val in err.kv.items()}
-            emit(json.dumps({"version": VERSION, "exit": err.code} | detail, indent=2))
+            emit(json_output({"version": VERSION, "exit": err.code} | detail))
         raise
 
 
@@ -1474,6 +2064,7 @@ if __name__ == "__main__":
             status = main(sys.argv[1:])
         finally:
             flush_stdout()  # a write error surfaces here, not in the exit-time flush (rc 120)
+            flush_stderr()
         sys.exit(status)
     except CheckError as err:
         log(**err.kv)

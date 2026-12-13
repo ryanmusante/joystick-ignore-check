@@ -1,3 +1,42 @@
+1.11.1 (2026-12-12)
+-------------------
+
+  - Recognize space-padded Wine timestamps and the Proton 9 virtual pad
+    deferral event. Reject incomplete session evidence and exclude the
+    logged CachyOS environment from device decisions.
+  - Require an explicit file when distinct newest logs tie. Check for
+    changes while reading a log. Expose header_complete and incomplete_events.
+  - Validate selected Steam IDs and reject ambiguous settings paths.
+    Leave empty or unrecognized launcher mappings unverified.
+  - Respect explicit ignore overrides. Withhold unsafe list rewrites and
+    suggestions that the selected launcher is expected to remove.
+  - Compare input identities across sources and catch duplicate events.
+    Probe the effective IGNORE or EXCEPT list and report unexpected changes
+    in other devices. Lock joystick enumeration where supported.
+  - Keep JSON paths Unicode-compatible, align legacy terminal output and
+    preserve usage exit codes on closed diagnostic pipes.
+  - Add regression cases for all of the above.
+
+
+1.11.0 (2026-12-12)
+-------------------
+
+  - Report INCONCLUSIVE with exit 1 when a warning prevents verification.
+  - Match SteamGameId and check all flagged pairs in the last log session.
+  - Separate ignored devices, creation attempts, controller creations,
+    virtual pad detection and CachyOS emulation.
+  - Scope Steam settings to the correct account and KeyValues paths.
+    Add --account for an explicit local account selection.
+  - Preserve quoted launch data and game arguments. Withhold suggestions
+    for unsupported syntax, file lists and ambiguous EXCEPT settings.
+  - Use coherent device IDs and input parent records. Limit sysfs lookups
+    to matching event paths. Saved dumps use sysfs only with --sysfs.
+  - Require complete SDL probe output and a baseline for every target.
+  - Add offline regression tests, usage examples and source references.
+  - Preserve the earlier release notes below as a historical record.
+    Refer to the current README for evidence limits and exit behavior.
+
+
 1.10.0 (2026-11-26)
 -------------------
 
